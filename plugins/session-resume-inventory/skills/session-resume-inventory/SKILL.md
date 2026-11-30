@@ -47,7 +47,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py"
 1. `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/restore.py"`（預設只預覽，取最新快照；指定用 `--snapshot <path>`）。只開某個 repo 的就加 `--repo <資料夾名>`（可重複，不分大小寫，比對整段資料夾名）；只開指定 session 就加 `--sid <id>`。
 2. 若輸出「Orca 沒在跑或連不上」：跑 `restore.py --open-orca` 啟動 Orca（失敗就請使用者手動打開 Orca），再回第 1 步。
 3. 把預覽計畫完整貼在回覆正文，問使用者是否開啟「要在 Orca 開回的 session」那一區。
-4. 使用者確認後才跑 `restore.py --apply`，回報每個分頁的 ✅／❌ 與 terminal handle。
+4. 使用者確認後才跑 `restore.py --apply`，並沿用第 1 步的 `--snapshot`／`--repo`／`--sid`（少帶會開到使用者沒確認的 session），回報每個分頁的 ✅／❌ 與 terminal handle。
 
 使用者說要「挑」「選」哪些開回時，改用勾選頁：照存快照的第 2～4 步，`build` 改 `--mode restore`；貼回後跑 `picker.py apply --mode restore --from-text <文字檔>`，它會把結果寫到 `session-snapshots/picked/` 並印出路徑（原快照不動），再用 `restore.py --snapshot <該路徑>` 走上面第 1、3、4 步。
 

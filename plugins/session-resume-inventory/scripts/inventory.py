@@ -123,17 +123,20 @@ def wsl_launcher_reachable(launcher: Path) -> bool:
     return _wsl_launcher_ok[key]
 
 
-def orca_exe() -> str | None:
+def orca_exe(for_open: bool = False) -> str | None:
     """Only the Orca ADE CLI. Bare `orca` is not trusted on Linux (often GNOME's screen reader);
     on Windows the desktop app ships it as `orca.exe`, so it is accepted there.
-    On Linux, `ORCA_IDE_CLI` wins; then Orca's WSL-runtime launcher when its runtime answers."""
+    On Linux, `ORCA_IDE_CLI` wins; then Orca's WSL-runtime launcher when its runtime answers.
+    `for_open` skips the WSL launcher: only the desktop launcher can bring up the Orca window."""
     if IS_WINDOWS:
         return which_on_path("orca-ide") or which_on_path("orca")
     override = os.environ.get("ORCA_IDE_CLI")
-    if override and os.access(override, os.X_OK):
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
         return override
     on_path = which_on_path("orca-ide")
     launcher = ORCA_WSL_LAUNCHER
+    if for_open:
+        return on_path or (str(launcher) if launcher.is_file() and os.access(launcher, os.X_OK) else None)
     if launcher.is_file() and os.access(launcher, os.X_OK) and str(launcher) != on_path \
             and wsl_launcher_reachable(launcher):
         return str(launcher)

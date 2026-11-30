@@ -37,10 +37,45 @@ class OrcaLauncherTests(unittest.TestCase):
         inv.wsl_launcher_reachable = lambda launcher: False
         self.assertEqual(inv.orca_exe(), "/home/u/.local/bin/orca-ide")
 
-    def test_override_wins(self):
+    def test_override_wins_over_reachable_wsl_launcher(self):
+        other = Path(self.tmp.name) / "my-orca"
+        other.write_text("#!/bin/sh\n", encoding="utf-8")
+        other.chmod(0o755)
+        inv.wsl_launcher_reachable = lambda launcher: True
+        os.environ[OVERRIDE] = str(other)
+        self.assertEqual(inv.orca_exe(), str(other))
+
+    def test_override_pointing_at_a_folder_is_ignored(self):
         inv.wsl_launcher_reachable = lambda launcher: False
-        os.environ[OVERRIDE] = str(self.launcher)
-        self.assertEqual(inv.orca_exe(), str(self.launcher))
+        os.environ[OVERRIDE] = self.tmp.name
+        self.assertEqual(inv.orca_exe(), "/home/u/.local/bin/orca-ide")
+
+    def test_open_skips_wsl_launcher(self):
+        inv.wsl_launcher_reachable = lambda launcher: True
+        self.assertEqual(inv.orca_exe(for_open=True), "/home/u/.local/bin/orca-ide")
+
+
+@unittest.skipIf(sys.platform == "win32", "runs a POSIX shell script")
+class LauncherProbeTests(unittest.TestCase):
+    """The probe runs the launcher's `status --json` and reads runtime.reachable."""
+
+    def probe(self, status_json: str) -> bool:
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "orca-ide"
+            fake.write_text(f"#!/bin/sh\necho '{status_json}'\n", encoding="utf-8")
+            fake.chmod(0o755)
+            inv._wsl_launcher_ok.clear()
+            try:
+                return inv.wsl_launcher_reachable(fake)
+            finally:
+                inv._wsl_launcher_ok.clear()
+
+    def test_reachable_runtime(self):
+        self.assertTrue(self.probe('{"ok": true, "result": {"runtime": {"reachable": true}}}'))
+
+    def test_unreachable_runtime_or_garbage(self):
+        self.assertFalse(self.probe('{"ok": true, "result": {"runtime": {"reachable": false}}}'))
+        self.assertFalse(self.probe("not json"))
 
 
 class FilterSessionsTests(unittest.TestCase):
@@ -67,6 +102,13 @@ class FilterSessionsTests(unittest.TestCase):
 
     def test_repo_and_sid_must_both_match(self):
         self.assertEqual(self.sids(["omPOS"], ["a", "b"]), ["a"])
+
+    def test_backslash_in_a_posix_folder_name_is_not_a_separator(self):
+        self.assertEqual(rs.path_folders("/work/archive\\pos"), ["work", "archive\\pos"])
+
+    def test_unc_host_is_not_a_folder(self):
+        self.assertEqual(rs.path_folders("\\\\pos\\Projects\\other-repo"), ["Projects", "other-repo"])
+        self.assertEqual(rs.path_folders("C:\\Users\\a\\omPOS"), ["Users", "a", "omPOS"])
 
 
 if __name__ == "__main__":

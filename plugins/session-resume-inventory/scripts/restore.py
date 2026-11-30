@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from inventory import (CLAUDE_PROJECTS, CODEX_SESSIONS, IS_WINDOWS, SNAPSHOT_DIR, argv_resume_sid, collect_claude,  # noqa: E402
                        collect_codex, is_claude_main, is_codex_main, is_windows_path, live_pids, normalize_path,
-                       orca_exe, proc_args, run_full, utf8_stdout)
+                       orca_exe, proc_args, run_full, utf8_stdout, _wsl_launcher_ok)
 
 TITLE_LEN = 40
 REASON_CLOSED = "下過 /session-close"
@@ -215,6 +215,15 @@ def build_plan(sessions: list[dict], live_sids: set[str], worktrees: dict[str, s
     return plan
 
 
+def path_folders(path: str) -> list[str]:
+    """Folder names of `path`, split by that path's own separator; a UNC host is not a folder."""
+    if path.startswith("\\\\"):
+        return [p for p in path[2:].split("\\")[1:] if p]
+    if is_windows_path(path):
+        return [p for p in re.split(r"[\\/]", path)[1:] if p]
+    return [p for p in path.split("/") if p]
+
+
 def filter_sessions(sessions: list[dict], repos: list[str], sids: list[str]) -> list[dict]:
     """Keep sessions whose cwd has a folder named like one of `repos`, and/or whose id is in `sids`.
     Folder match, not substring, so `--repo pos` does not pick up `omPOS`."""
@@ -225,7 +234,7 @@ def filter_sessions(sessions: list[dict], repos: list[str], sids: list[str]) -> 
         if wanted_sids and s.get("sid") not in wanted_sids:
             return False
         if wanted_repos:
-            parts = {p.casefold() for p in re.split(r"[\\/]", normalize_path(s.get("cwd") or "")) if p}
+            parts = {p.casefold() for p in path_folders(normalize_path(s.get("cwd") or ""))}
             return bool(parts & wanted_repos)
         return True
 
@@ -233,7 +242,7 @@ def filter_sessions(sessions: list[dict], repos: list[str], sids: list[str]) -> 
 
 
 def orca_json(args: list[str], timeout: int = 30) -> dict:
-    exe = orca_exe()
+    exe = orca_exe(for_open=args[:1] == ["open"])
     if not exe:
         return {"ok": False, "error": {"message": "Orca CLI（orca-ide；Windows 為 orca.exe）不在 PATH"}}
     out, err = run_full([exe, *args, "--json"], timeout)
@@ -341,8 +350,11 @@ def main() -> None:
 
     if opts.open_orca:
         res = orca_json(["open"], timeout=180)
+        _wsl_launcher_ok.clear()  # the runtime may have come up during `open`; probe again
         ok = orca_reachable()
-        print("Orca 已就緒" if ok else f"Orca 啟動失敗：{res.get('error', {}).get('message', res)}")
+        if not res.get("ok"):
+            print(f"開 Orca 視窗沒成功：{res.get('error', {}).get('message', res)}")
+        print("Orca 執行環境已就緒（可以開分頁）" if ok else "Orca 啟動失敗：執行環境連不上")
         sys.exit(0 if ok else 1)
 
     snap_path, snap = load_snapshot(opts.snapshot)
