@@ -74,10 +74,12 @@ class CodexReviewFixTests(unittest.TestCase):
         import shutil
         orig = shutil.which
         shutil.which = lambda name, path=None: "/usr/bin/orca" if name == "orca" else None
+        orig_launcher = inv.ORCA_WSL_LAUNCHER
+        inv.ORCA_WSL_LAUNCHER = Path("/nonexistent/orca-ide")
         try:
             self.assertIsNone(inv.orca_exe())
         finally:
-            shutil.which = orig
+            shutil.which, inv.ORCA_WSL_LAUNCHER = orig, orig_launcher
 
     @unittest.skipIf(sys.platform == "win32", "POSIX permission bits do not apply on Windows")
     def test_snapshot_is_owner_only(self):

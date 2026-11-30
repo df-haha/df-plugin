@@ -104,10 +104,40 @@ def powershell_exe() -> str:
                / "v1.0" / "powershell.exe")
 
 
+# Orca writes this launcher when its runtime runs inside WSL. The `orca-ide` on a login shell's
+# PATH is often the Windows launcher instead, and that one cannot see WSL worktrees.
+ORCA_WSL_LAUNCHER = Path.home() / ".orca" / "cli" / "bin" / "orca-ide"
+_wsl_launcher_ok: dict[str, bool] = {}
+
+
+def wsl_launcher_reachable(launcher: Path) -> bool:
+    key = str(launcher)
+    if key not in _wsl_launcher_ok:
+        try:
+            out = subprocess.run([key, "status", "--json"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=15).stdout
+            res = json.loads(out)
+            _wsl_launcher_ok[key] = bool(res.get("ok") and res["result"].get("runtime", {}).get("reachable"))
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, AttributeError):
+            _wsl_launcher_ok[key] = False
+    return _wsl_launcher_ok[key]
+
+
 def orca_exe() -> str | None:
     """Only the Orca ADE CLI. Bare `orca` is not trusted on Linux (often GNOME's screen reader);
-    on Windows the desktop app ships it as `orca.exe`, so it is accepted there."""
-    return which_on_path("orca-ide") or (which_on_path("orca") if IS_WINDOWS else None)
+    on Windows the desktop app ships it as `orca.exe`, so it is accepted there.
+    On Linux, `ORCA_IDE_CLI` wins; then Orca's WSL-runtime launcher when its runtime answers."""
+    if IS_WINDOWS:
+        return which_on_path("orca-ide") or which_on_path("orca")
+    override = os.environ.get("ORCA_IDE_CLI")
+    if override and os.access(override, os.X_OK):
+        return override
+    on_path = which_on_path("orca-ide")
+    launcher = ORCA_WSL_LAUNCHER
+    if launcher.is_file() and os.access(launcher, os.X_OK) and str(launcher) != on_path \
+            and wsl_launcher_reachable(launcher):
+        return str(launcher)
+    return on_path
 
 
 def exe_name(arg0: str) -> str:

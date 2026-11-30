@@ -44,7 +44,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py"
 
 使用者說「復原 session」時，照順序做，**不可跳過第 3 步的確認**：
 
-1. `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/restore.py"`（預設只預覽，取最新快照；指定用 `--snapshot <path>`）。
+1. `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/restore.py"`（預設只預覽，取最新快照；指定用 `--snapshot <path>`）。只開某個 repo 的就加 `--repo <資料夾名>`（可重複，不分大小寫，比對整段資料夾名）；只開指定 session 就加 `--sid <id>`。
 2. 若輸出「Orca 沒在跑或連不上」：跑 `restore.py --open-orca` 啟動 Orca（失敗就請使用者手動打開 Orca），再回第 1 步。
 3. 把預覽計畫完整貼在回覆正文，問使用者是否開啟「要在 Orca 開回的 session」那一區。
 4. 使用者確認後才跑 `restore.py --apply`，回報每個分頁的 ✅／❌ 與 terminal handle。
