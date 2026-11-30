@@ -31,7 +31,10 @@ python3 plugins/session-resume-inventory/scripts/picker.py apply --mode save --f
 python3 plugins/session-resume-inventory/scripts/restore.py            # 預覽要開回哪些
 python3 plugins/session-resume-inventory/scripts/restore.py --apply    # 確認後在 Orca 開分頁
 python3 plugins/session-resume-inventory/scripts/restore.py --open-orca  # Orca 沒開時先啟動
+python3 plugins/session-resume-inventory/scripts/restore.py --repo omPOS --apply  # 只開某個 repo 的（資料夾名，可重複；也可 --sid <id>）
 ```
+
+Linux 上預設用 Orca 的 WSL 執行環境 CLI（`~/.orca/cli/bin/orca-ide`，它連得上才用），否則用 PATH 上的 `orca-ide`；要指定就設 `ORCA_IDE_CLI=<路徑>`。
 
 - 存快照後會產生一張勾選頁（HTML），依專案分組、每列一句在做什麼；使用者勾完按「複製選擇結果」貼回，快照就只留勾選的，完整版備份在 `session-snapshots/full/`。重勾會從完整版重新篩。
 - 復原時也可以用 `--mode restore` 產生勾選頁，篩選結果寫到 `session-snapshots/picked/`，原快照不動。
