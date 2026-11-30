@@ -218,7 +218,7 @@ def build_plan(sessions: list[dict], live_sids: set[str], worktrees: dict[str, s
 def path_folders(path: str) -> list[str]:
     """Folder names of `path`, split by that path's own separator; a UNC host is not a folder."""
     if path.startswith("\\\\"):
-        return [p for p in path[2:].split("\\")[1:] if p]
+        return [p for p in re.split(r"[\\/]", path[2:])[1:] if p]
     if is_windows_path(path):
         return [p for p in re.split(r"[\\/]", path)[1:] if p]
     return [p for p in path.split("/") if p]

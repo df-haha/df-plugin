@@ -110,6 +110,9 @@ class FilterSessionsTests(unittest.TestCase):
         self.assertEqual(rs.path_folders("\\\\pos\\Projects\\other-repo"), ["Projects", "other-repo"])
         self.assertEqual(rs.path_folders("C:\\Users\\a\\omPOS"), ["Users", "a", "omPOS"])
 
+    def test_unc_path_with_mixed_separators(self):
+        self.assertEqual(rs.path_folders("\\\\fileserver\\share\\Projects/omPOS"), ["share", "Projects", "omPOS"])
+
 
 if __name__ == "__main__":
     unittest.main()
