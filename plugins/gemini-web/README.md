@@ -51,7 +51,7 @@ python3 $GW transcribe /tmp/mt.m4a --out /tmp/tr.txt --account-index 1 --json
 ## 測試
 
 ```bash
-python3 -m unittest discover -s tests -v    # 67 tests，mock OrcaClient，不需要瀏覽器
+python3 -m unittest discover -s tests -v    # 139 tests，mock OrcaClient，不需要瀏覽器
 ```
 
 License: MIT

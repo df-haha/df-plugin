@@ -101,7 +101,7 @@ python3 $GW transcribe /tmp/meeting.m4a --out /tmp/transcript.txt \
 | `image` 原圖下載 | ✅ 實測 | createObjectURL tap → captured Blob → base64 分塊取出 |
 | `deep-research start` | ✅ 實測（到 WAITING_PLAN_CONFIRM） | confirm/status/fetch 為同路徑 mock 測 + DOM 事實實測 |
 | `video` / `video-fetch` | ⚠️ 未實測（省 Veo 額度） | onboarding fail-closed 與 GENERATING 持久化有 mock 測 |
-| 單元測試 | ✅ 72 tests（mock OrcaClient） | `python3 -m unittest discover -s tests -v` |
+| 單元測試 | ✅ 139 tests（mock OrcaClient） | `python3 -m unittest discover -s tests -v` |
 
 ### 實測紀錄（2026-12-01，zh-TW UI，Orca 內嵌瀏覽器）
 
@@ -120,7 +120,7 @@ python3 $GW transcribe /tmp/meeting.m4a --out /tmp/transcript.txt \
 | `transcribe <實測長會議音檔.m4a>`（129.5MB／88m38s，`--max-mb 100 --account-index 1 --model hydrogen --thinking low`） | ok，PyAV stream-copy 自動均切 2 段（各 62.1MB／44m19s）→ 原生 orca-ide 上傳 → 全文 34,116 字（25,165 中文字）、408s 完成，44:18 切點無縫銜接 |
 | `transcribe` 用 `neon`（low & high）＋音檔 | ❌ 5/5 次送出後對話遭伺服器重設回 `/app`（`conversation_discarded`），44-min 大檔與 3-min 小檔都一樣；同帳號 neon 純文字問答正常 → **音檔轉錄優先用 `hydrogen`** |
 
-實測中修正並驗證的坑：③ 大檔 base64 經 `__gwExtractBuf` 分塊取出（200KB/次），webp 原檔不經 canvas 重編碼；① `input[type=file]` 要開「上傳與工具」選單後才會掛進 DOM；② 送出鈕偶爾 click 沒反應，已加「送出後驗證 composer 清空／Stop 鈕」機制，未送出才會重點（不會重送已送出的 prompt）。
+實測中修正並驗證的坑：③ 大檔 base64 經 `__gwExtractBuf` 分塊取出（200KB/次），webp 原檔不經 canvas 重編碼；① `input[type=file]` 要開「上傳與工具」選單後才會掛進 DOM；② 送出改為 `send_and_confirm` 單次點擊語意：按送出**最多一次**，之後輪詢 stop 鈕出現／composer 清空／responseCount +1 確認送達。頁面已在生成中會先擋下 `page_busy`（sent:false）；找不到送出鈕是 `send_failed`（sent:false，可重試）；若 click 已發出但逾時無法確認則是 `send_unconfirmed`（**sent:true，絕不重送**，改以 `read` 輪詢結果）。
 
 **轉錄品質與穩定性（T3 實測結論）**：
 - 44 分鐘單段在台語／多人搶話處容易出現單字逗號碎片；切短一點（`--max-minutes 10`～`15`）或用 `thinking high`，品質與斷句明顯更好。

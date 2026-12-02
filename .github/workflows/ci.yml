@@ -12,4 +12,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
       - run: node --test 'plugins/**/*.test.js'
+      - run: python3 -m unittest discover -s plugins/gemini-web/tests -v

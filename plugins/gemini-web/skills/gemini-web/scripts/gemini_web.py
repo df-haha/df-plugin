@@ -12,6 +12,8 @@ Safety model:
 
 import argparse
 import base64
+import contextlib
+import hashlib
 import json
 import math
 import os
@@ -21,6 +23,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 GNOME_ORCA = "/usr/bin/orca"  # screen reader — never use
 
@@ -36,6 +39,31 @@ def gemini_app_url(account_index=None):
     if account_index is None:
         return "https://gemini.google.com/app"
     return f"https://gemini.google.com/u/{account_index}/app"
+
+
+def validate_gemini_url(url, account_index=None):
+    """True only for https://gemini.google.com URLs; when account_index is
+    set the path must be scoped to /u/<N>/ (or equal /u/<N>)."""
+    try:
+        p = urlparse(url or "")
+    except (TypeError, ValueError):
+        return False
+    if p.scheme != "https" or (p.hostname or "").lower() != "gemini.google.com":
+        return False
+    if account_index is not None:
+        base = f"/u/{account_index}"
+        if p.path != base and not p.path.startswith(base + "/"):
+            return False
+    return True
+
+
+def is_conversation_url(url, account_index=None):
+    """A Gemini URL that names one specific conversation (/app/<id>).
+    A bare /app page is NOT a conversation: navigating there opens a new
+    chat, so it can never prove which conversation a run belongs to."""
+    if not validate_gemini_url(url, account_index):
+        return False
+    return bool(re.search(r"/app/[0-9a-zA-Z]", urlparse(url).path))
 
 # ---------------------------------------------------------------------------
 # JS snippets (each evaluates to a JSON string via JSON.stringify)
@@ -81,6 +109,7 @@ JS_HISTORY = r"""
 JSON.stringify([...document.querySelectorAll('a[href*="/app/"]')]
   .map(a => ({title: (a.innerText || '').trim(), href: a.getAttribute('href')}))
   .filter(x => x.title)
+  .filter(x => /^(?:\/app\/|\/u\/\d+\/app\/|https:\/\/gemini\.google\.com\/)/.test(x.href || ''))
   .filter((v, i, arr) => arr.findIndex(y => y.href === v.href) === i)
   .slice(0, %d))
 """.strip()
@@ -91,24 +120,28 @@ JSON.stringify((() => {
   const last = resps[resps.length - 1];
   if (!last) return {text: '', found: false};
   const md = last.querySelector('.markdown, message-content') || last;
-  const imgs = [...last.querySelectorAll('img')].map(i => ({src: (i.src || '').slice(0, 120), w: i.naturalWidth, h: i.naturalHeight}));
-  const vids = [...last.querySelectorAll('video')].map(v => ({src: (v.currentSrc || v.src || '').slice(0, 160), rs: v.readyState}));
+  const imgs = [...last.querySelectorAll('img')].map(i => ({src: i.src || '', w: i.naturalWidth, h: i.naturalHeight}));
+  const vids = [...last.querySelectorAll('video')].map(v => ({src: v.currentSrc || v.src || '', rs: v.readyState}));
   return {text: md.innerText || '', found: true, images: imgs, videos: vids};
 })())
 """.strip()
 
 JS_ALL_TURNS = r"""
 JSON.stringify((() => {
-  const out = [];
-  const queries = [...document.querySelectorAll('user-query, .query-text, [class*=query]')];
-  const resps = [...document.querySelectorAll('model-response')];
-  for (const r of resps) {
-    const md = r.querySelector('.markdown, message-content') || r;
-    out.push({role: 'model', text: (md.innerText || '').slice(0, 20000),
-      images: [...r.querySelectorAll('img')].map(i => ({src: (i.src || '').slice(0,140), w: i.naturalWidth, h: i.naturalHeight}))});
-  }
-  const users = [...document.querySelectorAll('user-query')].map(u => (u.innerText || '').trim()).filter(Boolean);
-  return {responses: out, userQueries: users, generating: [...document.querySelectorAll('button[aria-label]')].some(b => /停止|Stop/i.test(b.getAttribute('aria-label') || ''))};
+  const turns = [...document.querySelectorAll('user-query, model-response')].map(n => {
+    if (n.tagName.toLowerCase() === 'user-query') {
+      return {role: 'user', text: (n.innerText || '').trim(), images: []};
+    }
+    const md = n.querySelector('.markdown, message-content') || n;
+    return {role: 'model', text: md.innerText || '',
+      images: [...n.querySelectorAll('img')].map(i => ({src: i.src || '', w: i.naturalWidth, h: i.naturalHeight}))};
+  });
+  return {
+    turns,
+    responses: turns.filter(t => t.role === 'model').map(t => ({text: t.text, images: t.images})),
+    userQueries: turns.filter(t => t.role === 'user').map(t => t.text).filter(Boolean),
+    generating: [...document.querySelectorAll('button[aria-label]')].some(b => /停止|Stop/i.test(b.getAttribute('aria-label') || '')),
+  };
 })())
 """.strip()
 
@@ -123,6 +156,9 @@ JS_INSTALL_BLOB_TAP = r"""
       try {
         const u = orig(b);
         window.__gwCapturedBlobs.push({url: u, blob: b});
+        if (window.__gwCapturedBlobs.length > 32) {
+          window.__gwCapturedBlobs.splice(0, window.__gwCapturedBlobs.length - 32);
+        }
         return u;
       } catch(e) { return orig(b); }
     };
@@ -136,13 +172,34 @@ JS_BLOB_INDEX = r"""
 JSON.stringify((window.__gwCapturedBlobs||[]).map(e => ({url: e.url, type: e.blob && e.blob.type, size: e.blob && e.blob.size})))
 """.strip()
 
+JS_COMPOSER_CHIPS = r"""
+JSON.stringify((() => {
+  const scope = document.querySelector(
+    'input-area-v2, .input-area, .composer, form');
+  // no composer container -> null (caller must not treat page-wide
+  // buttons such as 'Close navigation' as composer attachment chips)
+  if (!scope) return null;
+  const labels = [...scope.querySelectorAll('button, [role="button"], mat-chip, .chip')]
+    .filter(e => e.offsetParent !== null)
+    .map(e => (e.innerText || e.getAttribute('aria-label') || '').trim())
+    .filter(t => t && /close|移除|remove|刪除|檔案|file|附件/i.test(t));
+  return [...new Set(labels)];
+})())
+""".strip()
+
 JS_UPLOAD_STATUS = r"""
 JSON.stringify((() => {
-  const prog = [...document.querySelectorAll('[role="progressbar"]')]
+  const scope = document.querySelector(
+    'input-area-v2, .input-area, .composer, form') || document;
+  const prog = [...scope.querySelectorAll('[role="progressbar"]')]
     .filter(e => e.offsetParent !== null).length;
-  const body = (document.body.innerText || '');
-  const uploading = /正在載入附件|正在上傳檔案|Uploading|Loading attachment/.test(body);
-  const err = /無法上傳|不支援|too large|exceeds|failed to upload/i.test(body);
+  const scopeText = (scope.innerText || '');
+  const uploading = /正在載入附件|正在上傳檔案|Uploading|Loading attachment/.test(scopeText);
+  const alerts = [...document.querySelectorAll(
+    '[role="alert"], .mat-mdc-snack-bar-container, [aria-live="assertive"], [aria-live="polite"], .error-message')]
+    .filter(e => e.offsetParent !== null)
+    .map(e => e.innerText || '').join(' ');
+  const err = /無法上傳|上傳失敗|不支援.*檔案|檔案.*不支援|unsupported file|file.*too large|exceeds.*(?:file|upload|size|mb|limit)|failed to upload/i.test(alerts);
   return {progress: prog, uploading, error: err};
 })())
 """.strip()
@@ -202,11 +259,84 @@ def check_output_path(path):
     return resolved
 
 
+def _validate_output_target(path):
+    """check_output_path + leaf-symlink rejection (no writes performed)."""
+    resolved = check_output_path(path)
+    # islink must test the unresolved path — realpath() would hide the link
+    if os.path.islink(os.path.abspath(os.path.expanduser(path))):
+        raise GWError("forbidden_output_path",
+                      f"Refusing to write through symlink: {resolved}")
+    return resolved
+
+
+def _prepare_write_target(path):
+    resolved = _validate_output_target(path)
+    parent = os.path.dirname(os.path.abspath(resolved)) or "."
+    check_output_path(parent)
+    os.makedirs(parent, exist_ok=True)
+    return resolved
+
+
+def _safe_write(path, data, binary=False):
+    resolved = _prepare_write_target(path)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    tmp_path = os.path.join(os.path.dirname(resolved) or ".",
+                            f".gw_tmp_{os.getpid()}_{time.time_ns()}")
+    try:
+        fd = os.open(tmp_path, flags, 0o644)
+        try:
+            os.write(fd, data if binary else data.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, resolved)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_write_text(path, text):
+    _safe_write(path, text, binary=False)
+
+
+def _safe_write_bytes(path, data):
+    _safe_write(path, data, binary=True)
+
+
 def check_input_file(path):
     resolved = os.path.realpath(os.path.expanduser(path))
     if not os.path.isfile(resolved):
         raise GWError("input_file_missing", f"No such file: {path}")
     return resolved
+
+
+def same_file(a, b):
+    """True when two user-supplied paths (~ allowed) name the same file."""
+    if not a or not b:
+        return False
+    ra = os.path.realpath(os.path.expanduser(str(a)))
+    rb = os.path.realpath(os.path.expanduser(str(b)))
+    if ra == rb:
+        return True
+    try:
+        return os.path.samefile(ra, rb)
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def after_send():
+    """Wrap everything that runs after a prompt was submitted: any GWError
+    raised inside is re-raised with sent=True so callers never resend."""
+    try:
+        yield
+    except GWError as e:
+        if e.detail.get("sent") is True:
+            raise
+        raise GWError(e.code, e.message + " (prompt was sent; do NOT resend)",
+                      **{**e.detail, "sent": True}) from e
 
 
 # ---------------------------------------------------------------------------
@@ -253,22 +383,37 @@ class OrcaClient:
 
     def run(self, *args, timeout=60, include_page=True):
         attempts = max(1, int(self.ime_retries) + 1)
+        cmd_label = (" ".join(args[:2]) if args and args[0] == "tab"
+                     else (args[0] if args else ""))
         for attempt in range(attempts):
-            proc = subprocess.run([self.cli] + self._args(*args, include_page=include_page),
-                                  capture_output=True, text=True, timeout=timeout)
+            try:
+                proc = subprocess.run(
+                    [self.cli] + self._args(*args, include_page=include_page),
+                    capture_output=True, text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                raise GWError(
+                    "orca_timeout",
+                    f"Orca subcommand '{cmd_label}' timed out after {timeout}s")
             out = proc.stdout.strip()
             try:
                 data = json.loads(out) if out else {}
             except json.JSONDecodeError:
+                detail = {"cmd": cmd_label, "returncode": proc.returncode}
+                if args and args[0] not in ("inserttext", "eval"):
+                    # prompts/upload payloads may appear in stdout AND stderr
+                    detail["stdout"] = out[:200]
+                    detail["stderr"] = (proc.stderr or "")[:200]
                 raise GWError("orca_bad_output",
-                              f"Non-JSON output from orca {' '.join(args)}",
-                              stdout=out[:500], stderr=proc.stderr[:500])
+                              f"Non-JSON output from orca '{cmd_label}'",
+                              **detail)
             if data.get("ok"):
                 return data.get("result", {})
             err = data.get("error") or {}
             msg = err.get("message") or proc.stderr.strip() or "orca command failed"
+            msg_low = (msg or "").lower()
             if (attempt < attempts - 1
-                    and "typing with an input method" in (msg or "").lower()):
+                    and "typing with an input method" in msg_low
+                    and "not sent" in msg_low):
                 time.sleep(self.ime_delay)
                 continue
             raise GWError(err.get("code", "orca_error"), msg)
@@ -429,9 +574,17 @@ class GeminiSession:
 
     # ---- tab management ----
     def _account_ok(self, url):
-        if self.account_index is None:
-            return True
-        return f"/u/{self.account_index}/" in (url or "")
+        return validate_gemini_url(url, self.account_index)
+
+    def verify_page_target(self):
+        url = (self.state().get("url") or "")
+        if not validate_gemini_url(url, self.account_index):
+            raise GWError(
+                "account_or_host_mismatch",
+                f"Current page '{url}' is not the expected Gemini "
+                f"account scope (account_index={self.account_index})",
+                url=url)
+        return True
 
     def ensure_tab(self):
         if self.orca.page_id:
@@ -505,9 +658,9 @@ class GeminiSession:
             raise GWError("model_not_found", f"No menu option for model '{model}'")
         self.orca.click(ref)
         time.sleep(0.8)
-        # fail closed: verify picker label
+        # fail closed: verify picker label — for every model incl. auto
         label = (self.state().get("pickerLabel") or "")
-        if model != "auto" and not re.search(self._names(model), label, re.I):
+        if not re.search(self._names(model), label, re.I):
             raise GWError("model_verify_failed",
                           f"Requested model '{model}' but picker shows '{label}'",
                           picker_label=label)
@@ -530,6 +683,34 @@ class GeminiSession:
             raise GWError("thinking_option_not_found", f"No thinking option '{level}'")
         self.orca.click(opt)
         time.sleep(0.8)
+        self._verify_thinking(level)
+
+    def _verify_thinking(self, level):
+        """Reopen the picker, hover the thinking submenu, and confirm the
+        checked menuitemradio matches the requested level; then Escape."""
+        alias_re = re.compile("|".join(THINKING_ALIASES[level]), re.I)
+        checked = []
+        ok = False
+        try:
+            self.open_model_picker()
+            ref = self.find_ref("menuitemradio", THINKING_SUBMENU_RE) or \
+                self.find_ref(None, THINKING_SUBMENU_RE)
+            if ref:
+                self.orca.hover(ref)
+                time.sleep(0.6)
+            checked = [r for r in (self.state().get("menuRadios") or [])
+                       if r.get("checked") == "true"]
+            ok = any(alias_re.search(r.get("name") or "") for r in checked)
+        finally:
+            try:
+                self.orca.keypress("Escape")
+            except GWError:
+                pass
+        if not ok:
+            raise GWError("thinking_verify_failed",
+                          f"Could not confirm thinking level '{level}' is "
+                          f"checked (checked radios: "
+                          f"{[r.get('name') for r in checked]})")
 
     # ---- tools menu ----
     def open_tools_menu(self):
@@ -624,53 +805,102 @@ class GeminiSession:
         ref = self.find_ref("button", SEND_RE, required=True, desc="send button")
         self.orca.click(ref)
 
-    def send_and_confirm(self, timeout=20.0, max_clicks=3):
-        """Click send, then verify the prompt actually left the composer.
+    def send_and_confirm(self, timeout=20.0):
+        """Click send exactly once, then verify submission.
 
-        Submission is confirmed when the composer text is cleared, a Stop
-        button appears, or a new model-response shows up. If the composer
-        still holds our text, the click did not register — retry the click
-        (the prompt has NOT been sent, so this is safe). Only returns True
-        once submission is confirmed; raises send_failed otherwise."""
-        clicks = 0
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            st = self.state()
-            composing = bool(re.sub(r"\s", "", st.get("composerText", "")))
-            if st.get("stopCount", 0) > 0:
-                return True
-            if not composing:
-                return True  # composer cleared -> submitted
-            if clicks < max_clicks:
-                ref = self.find_ref("button", SEND_RE)
-                if ref:
-                    self.orca.click(ref)
-                    clicks += 1
-            time.sleep(1.5)
-        # final state check
-        st = self.state()
-        if st.get("stopCount", 0) > 0 \
-                or not re.sub(r"\s", "", st.get("composerText", "")):
-            return True
-        raise GWError("send_failed",
-                      "Send click did not register — prompt NOT sent, safe to retry",
-                      sent=False)
+        - If the page is already generating (stopCount > 0) before the
+          click, refuse outright (page_busy, sent=False) — sending into a
+          busy page is how duplicated/queued prompts happen.
+        - The send button is clicked at most ONCE; it is never re-clicked,
+          because an unconfirmed second click could double-submit.
+        - If confirmation never arrives by deadline, raise
+          send_unconfirmed (sent=True) — the click WAS dispatched, so the
+          caller must not retry."""
+        st0 = self.state()
+        if st0.get("stopCount", 0) > 0:
+            raise GWError("page_busy",
+                          "Page is already generating; refusing to send",
+                          sent=False)
+        before_responses = st0.get("responseCount", 0)
+        ref = self.find_ref("button", SEND_RE)
+        if not ref:
+            raise GWError("send_failed",
+                          "Send button not found — prompt NOT sent",
+                          sent=False)
+        try:
+            self.orca.click(ref)
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                st = self.state()
+                if st.get("stopCount", 0) > 0:
+                    return True
+                if not re.sub(r"\s", "", st.get("composerText", "")):
+                    return True  # composer cleared -> submitted
+                if st.get("responseCount", 0) > before_responses:
+                    return True
+                time.sleep(1.5)
+        except GWError as e:
+            # any failure AFTER the click was dispatched (incl. orca_timeout)
+            # means the prompt may already be sent — mark sent=True so the
+            # caller never double-sends
+            raise GWError(e.code, e.message,
+                          **{**e.detail, "sent": True})
+        raise GWError("send_unconfirmed",
+                      "Send click was dispatched once but submission could "
+                      "not be confirmed; do NOT resend",
+                      sent=True)
 
     # ---- attachments ----
-    def _wait_attachment_ready(self, name, size_bytes):
-        """Poll until chip present AND upload progressbar gone AND no error toast."""
+    _GENERIC_CLOSE_RE = re.compile(
+        r"close (navigation|menu|dialog|sidebar)|關閉選單|關閉.*選單|"
+        r"close$", re.I)
+    _ATTACH_REMOVE_RE = re.compile(
+        r"移除檔案|remove file|remove attachment|移除附件|移除 .+|刪除 .+|"
+        r"delete .+", re.I)
+
+    def _attachment_chips(self):
+        """(chips, scoped) — attachment chip labels currently visible.
+        Prefers composer-scoped JS_COMPOSER_CHIPS; falls back to a filtered
+        global snapshot (excluding generic close/nav labels) only when the
+        eval returns a non-list (e.g. legacy mock)."""
+        res = self.orca.eval_json(JS_COMPOSER_CHIPS)
+        if isinstance(res, list):
+            return set(res), True
+        chips = set()
+        try:
+            refs = self.orca.snapshot()
+        except GWError:
+            refs = {}
+        for meta in refs.values():
+            label = _norm(meta.get("name"))
+            if not label:
+                continue
+            if self._GENERIC_CLOSE_RE.search(label):
+                continue
+            if self._ATTACH_REMOVE_RE.search(label) or \
+                    re.search(r"\.[a-z0-9]{2,5}\b", label, re.I):
+                chips.add(label)
+        return chips, False
+
+    def _wait_attachment_ready(self, name, size_bytes, before_chips=None):
+        """Poll until a NEW chip appears AND upload progressbar gone AND
+        no error toast. The chip must match our filename stem, or — when
+        chips are composer-scoped — simply be new since before_chips.
+        A pre-existing or unrelated 'close' button is never proof."""
+        before_chips = set(before_chips or ())
         stem = re.escape(os.path.splitext(name)[0][:12])
         size_mb = size_bytes / (1024 * 1024)
         deadline = time.time() + min(300.0, max(30.0, size_mb * 4 + 30))
+        stem_re = re.compile(stem, re.I)
         while time.time() < deadline:
-            st = self.state()
-            chip = self.find_ref("button", re.compile(
-                r"close|移除|remove|" + stem, re.I)) or \
-                re.search(stem, json.dumps(st, ensure_ascii=False), re.I)
             up = self.orca.eval_json(JS_UPLOAD_STATUS) or {}
             if up.get("error"):
                 raise GWError("attach_upload_error",
                               f"Upload error toast detected for '{name}'")
+            cur, scoped = self._attachment_chips()
+            new_chips = cur - before_chips
+            chip = any(stem_re.search(c) for c in new_chips) or \
+                (scoped and len(new_chips) > 0)
             if chip and not up.get("progress") and not up.get("uploading"):
                 return True
             time.sleep(1.5)
@@ -761,21 +991,24 @@ class GeminiSession:
 
     def attach_file(self, path):
         path = normalize_input_path(path)
-        data = Path(path).read_bytes()
+        size_bytes = os.path.getsize(path)
         mime = _guess_mime(path)
         name = os.path.basename(path)
+        before_chips, _ = self._attachment_chips()
         info = self._attach_native_ide(path)
         if not info:
             info = self._attach_native_orca(path)
         if not info:
-            if len(data) > EVAL_UPLOAD_MAX_BYTES:
+            if size_bytes > EVAL_UPLOAD_MAX_BYTES:
                 raise GWError("upload_too_large_for_eval",
-                              f"{name} is {len(data)} bytes; chunked eval upload "
+                              f"{name} is {size_bytes} bytes; chunked eval upload "
                               f"limited to {EVAL_UPLOAD_MAX_BYTES} — install orca-ide "
                               "or run on a non-WSL host")
+            # lazy: read the file only when the eval fallback actually needs it
+            data = Path(path).read_bytes()
             info = self._attach_eval_chunked(path, data, mime, name)
-        self._wait_attachment_ready(name, len(data))
-        return {"file": name, "bytes": len(data), "mime": mime, **info}
+        self._wait_attachment_ready(name, size_bytes, before_chips=before_chips)
+        return {"file": name, "bytes": size_bytes, "mime": mime, **info}
 
     # ---- completion / extraction ----
     def is_generating(self):
@@ -791,25 +1024,30 @@ class GeminiSession:
         }
 
     def wait_completion(self, timeout, is_done_extra=None,
-                        poll_interval=POLL_INTERVAL, min_responses=1):
+                        poll_interval=POLL_INTERVAL, min_responses=1,
+                        already_active=False):
         """Wait until not generating and signature stable across 2 polls.
 
         min_responses guards against returning a stale previous turn when
         continuing an existing conversation: the completion signal is only
-        honored once responseCount >= min_responses."""
+        honored once responseCount >= min_responses. already_active marks
+        generation as already underway (e.g. send_and_confirm just
+        returned True), so a reset back to bare /app before the first poll
+        still counts as conversation_discarded."""
         deadline = time.time() + timeout
         last_sig = None
         stable = 0
-        seen_activity = False
+        seen_activity = bool(already_active)
         discarded_polls = 0
         while time.time() < deadline:
             sig = self.completion_signature()
             if sig["generating"] or sig["responses"] >= min_responses:
                 seen_activity = True
             url = sig.get("url") or ""
+            path_only = urlparse(url).path if url else ""
             if (seen_activity and not sig["generating"]
                     and sig["responses"] == 0
-                    and re.search(r"/app/?$", url)):
+                    and re.search(r"/app/?$", path_only)):
                 discarded_polls += 1
                 if discarded_polls >= 3:
                     raise GWError(
@@ -853,19 +1091,30 @@ class GeminiSession:
         return len(self.captured_blob_index())
 
     def _read_extract_buf(self, meta):
-        """Pull window.__gwExtractBuf out in EXTRACT_CHUNK slices."""
+        """Pull window.__gwExtractBuf out in EXTRACT_CHUNK slices.
+
+        Returns None when the buffer is empty or a chunk read truncated —
+        never a silent partial payload. The buffer is always cleared."""
         total = int(meta.get("total") or 0)
         parts = []
         off = 0
-        while off < total:
-            chunk = self.orca.eval(
-                f"window.__gwExtractBuf.slice({off},{off + EXTRACT_CHUNK})")
-            if not chunk:
-                break
-            parts.append(chunk)
-            off += len(chunk)
-        self.orca.eval("window.__gwExtractBuf=''")
-        return "".join(parts)
+        try:
+            while off < total:
+                chunk = self.orca.eval(
+                    f"window.__gwExtractBuf.slice({off},{off + EXTRACT_CHUNK})")
+                if not chunk:
+                    break
+                parts.append(chunk)
+                off += len(chunk)
+        finally:
+            try:
+                self.orca.eval("window.__gwExtractBuf=''")
+            except GWError:
+                pass
+        joined = "".join(parts)
+        if total <= 0 or len(joined) != total:
+            return None
+        return joined
 
     def fetch_captured_blob_b64(self, index):
         """Read captured blob[index] as base64 via __gwExtractBuf chunks."""
@@ -926,7 +1175,7 @@ JSON.stringify((()=>{{
   const want = {json.dumps(img_src or '')};
   const imgs = [...document.querySelectorAll('model-response img')];
   const cands = imgs.filter(i => (i.src||'').startsWith('blob:') || i.naturalWidth >= 256);
-  const img = (want && cands.find(i => i.src === want)) || cands[0];
+  const img = want ? (cands.find(i => i.src === want) || null) : cands[0];
   if (!img) return null;
   const c = document.createElement('canvas');
   c.width = img.naturalWidth; c.height = img.naturalHeight;
@@ -996,9 +1245,10 @@ def load_prompt(args):
 
 
 def write_state(run_dir, state):
+    run_dir = check_output_path(run_dir)
     Path(run_dir).mkdir(parents=True, exist_ok=True)
-    Path(run_dir, "state.json").write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    _safe_write_text(str(Path(run_dir, "state.json")),
+                     json.dumps(state, ensure_ascii=False, indent=2))
 
 
 def read_state(run_dir):
@@ -1075,6 +1325,10 @@ def _goto_conversation(sess, conv):
     if not conv:
         return
     if conv.startswith("http"):
+        if not validate_gemini_url(conv, sess.account_index):
+            raise GWError("invalid_conversation_url",
+                          f"--conversation URL '{conv}' is not a valid "
+                          f"Gemini URL for this account")
         sess.orca.goto(conv)
     elif re.fullmatch(r"[0-9a-f]{10,}", conv):
         sess.orca.goto(f"{gemini_app_url(sess.account_index)}/{conv}")
@@ -1084,8 +1338,11 @@ def _goto_conversation(sess, conv):
         for it in items:
             if conv.lower() in (it.get("title") or "").lower():
                 href = it["href"]
-                sess.orca.goto(href if href.startswith("http")
-                               else "https://gemini.google.com" + href)
+                full_url = (href if href.startswith("http")
+                            else "https://gemini.google.com" + href)
+                if not validate_gemini_url(full_url, sess.account_index):
+                    continue
+                sess.orca.goto(full_url)
                 break
         else:
             raise GWError("conversation_not_found", f"No conversation matching '{conv}'")
@@ -1103,12 +1360,18 @@ def _save_images_from_answer(sess, ans, out_dir, prefix="img"):
     for idx, im in enumerate(imgs):
         blob_data = None
         # 1) captured blobs — match by blob URL first so multiple images
-        #    never collapse onto blob 0; else first unused image blob
+        #    never collapse onto blob 0. For blob: srcs an exact URL match
+        #    is required; never fall back to an unrelated blob.
         candidates = [bi for bi, e in enumerate(blob_index)
                       if bi not in used_blobs
                       and (e.get("type") or "").startswith("image")]
         exact = [bi for bi in candidates if blob_index[bi].get("url") == im.get("src")]
-        for bi in (exact or candidates):
+        src0 = im.get("src") or ""
+        has_url = src0.startswith("blob:") or src0.startswith("http")
+        # a src'd image may ONLY take an exact captured-blob match —
+        # grabbing an unrelated blob would save the wrong image
+        try_order = exact if has_url else (exact or candidates)
+        for bi in try_order:
             cand = sess.fetch_captured_blob_b64(bi)
             if cand and cand.get("b64"):
                 blob_data = cand
@@ -1131,10 +1394,13 @@ def _save_images_from_answer(sess, ans, out_dir, prefix="img"):
         if not b64:
             continue
         raw = base64.b64decode(b64)
+        if blob_data and blob_data.get("size") is not None \
+                and len(raw) != int(blob_data["size"]):
+            continue  # truncated transfer — do not save
         if not valid_image_header(raw):
             continue
         fn = Path(out_dir) / f"{prefix}_{idx}{_img_ext(raw)}"
-        fn.write_bytes(raw)
+        _safe_write_bytes(str(fn), raw)
         saved.append({"path": str(fn), "bytes": len(raw),
                       "dimensions": png_dimensions(raw), "source_img": im})
     return saved
@@ -1147,8 +1413,23 @@ def cmd_read(args):
         _goto_conversation(sess, args.conversation)
     turns = sess.orca.eval_json(JS_ALL_TURNS) or {}
     resps = turns.get("responses", [])
+    dom_turns = turns.get("turns") or []
     if args.last:
         resps = resps[-args.last:]
+        if dom_turns:
+            n_model = 0
+            cut = 0
+            for i in range(len(dom_turns) - 1, -1, -1):
+                if dom_turns[i].get("role") == "model":
+                    n_model += 1
+                    if n_model == args.last:
+                        cut = i
+                        break
+            # include the user turn immediately before the first kept
+            # model turn, so each kept exchange stays paired
+            if cut > 0 and dom_turns[cut - 1].get("role") == "user":
+                cut -= 1
+            dom_turns = dom_turns[cut:]
     images_saved = []
     if args.save_images:
         ans = {"images": []}
@@ -1159,12 +1440,18 @@ def cmd_read(args):
     if args.out:
         out = check_output_path(args.out)
         lines = ["# Gemini Conversation\n"]
-        for q in turns.get("userQueries", []):
-            lines.append(f"## User\n\n{q}\n")
-        for i, r in enumerate(resps):
-            lines.append(f"## Model response {i+1}\n\n{r['text']}\n")
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        Path(out).write_text("\n".join(lines), encoding="utf-8")
+        if dom_turns:
+            for t in dom_turns:
+                if t.get("role") == "user":
+                    lines.append(f"## User\n\n{t.get('text', '')}\n")
+                else:
+                    lines.append(f"## Model\n\n{t.get('text', '')}\n")
+        else:
+            for q in turns.get("userQueries", []):
+                lines.append(f"## User\n\n{q}\n")
+            for i, r in enumerate(resps):
+                lines.append(f"## Model response {i+1}\n\n{r['text']}\n")
+        _safe_write_text(args.out, "\n".join(lines))
         md = out
     return _finish(sess, args, ok("read",
         url=sess.state().get("url"),
@@ -1193,6 +1480,12 @@ def _prepare_send(sess, args, prompt, tool=None, accept_onboarding=False):
         sess.select_video_tool(accept_onboarding)
     elif tool == "deep_research":
         sess.select_deep_research()
+    # last boundary check before we attach anything or type the prompt
+    sess.verify_page_target()
+    if sess.state().get("stopCount", 0) > 0:
+        raise GWError("page_busy",
+                      "Page is already generating; refusing to send",
+                      sent=False)
     attachments = []
     for f in getattr(args, "attach", None) or []:
         attachments.append(sess.attach_file(f))
@@ -1210,33 +1503,31 @@ def cmd_ask(args):
     prompt = load_prompt(args)
     if not prompt:
         raise GWError("missing_prompt", "Provide --prompt or --prompt-file")
+    if getattr(args, "out", None):
+        _validate_output_target(args.out)  # fail fast, before browser/send
+        if same_file(args.out, getattr(args, "prompt_file", None)):
+            raise GWError("forbidden_output_path",
+                          "Output path must not overwrite prompt file")
     sess = build_session(args)
     attachments = _prepare_send(sess, args, prompt)
-    sent = False
-    try:
-        before_responses = sess.state().get("responseCount", 0)
-        sess.send_and_confirm()
-        sent = True
+    before_responses = sess.state().get("responseCount", 0)
+    sess.send_and_confirm()
+    with after_send():
         if not sess.wait_completion(args.timeout,
-                                    min_responses=before_responses + 1):
+                                    min_responses=before_responses + 1,
+                                    already_active=True):
             return _finish(sess, args, fail("ask", "timeout",
                 f"Response not complete within {args.timeout}s — prompt WAS sent; do NOT resend, poll `read` instead.",
                 sent=True))
         ans = sess.answer()
-    except GWError as e:
-        if sent:
-            raise GWError(e.code, e.message + " (prompt was sent; do NOT resend)", sent=True)
-        raise
-    text = ans.get("text", "")
-    out = None
-    if args.out:
-        out = check_output_path(args.out)
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-        Path(out).write_text(f"# Gemini Ask\n\n## Prompt\n\n{prompt}\n\n## Response\n\n{text}\n",
-                             encoding="utf-8")
-    return _finish(sess, args, ok("ask", sent=True, text=text,
-                                  url=sess.state().get("url"),
-                                  attachments=attachments, out=out))
+        text = ans.get("text", "")
+        out = None
+        if args.out:
+            out = check_output_path(args.out)
+            _safe_write_text(args.out, f"# Gemini Ask\n\n## Prompt\n\n{prompt}\n\n## Response\n\n{text}\n")
+        return _finish(sess, args, ok("ask", sent=True, text=text,
+                                      url=sess.state().get("url"),
+                                      attachments=attachments, out=out))
 
 
 def cmd_image(args):
@@ -1253,7 +1544,11 @@ def cmd_image(args):
     sess.install_blob_tap(reset=True)
     before_responses = sess.state().get("responseCount", 0)
     sess.send_and_confirm()
-    sent = True
+    with after_send():
+        return _image_after_send(sess, args, before_responses, out_dir)
+
+
+def _image_after_send(sess, args, before_responses, out_dir):
     def extra_done():
         if sess.state().get("responseCount", 0) < before_responses + 1:
             return False
@@ -1262,7 +1557,8 @@ def cmd_image(args):
                 if (i.get("src") or "").startswith("blob:") or (i.get("w") or 0) >= 256]
         return bool(imgs) and not sess.is_generating()
     if not sess.wait_completion(args.timeout, is_done_extra=extra_done,
-                                min_responses=before_responses + 1):
+                                min_responses=before_responses + 1,
+                                already_active=True):
         return _finish(sess, args, fail("image", "timeout",
             f"Image not ready within {args.timeout}s — prompt WAS sent (sent=true); never resend, retry read later.",
             sent=True))
@@ -1278,11 +1574,20 @@ def cmd_image(args):
 
 # ---- deep-research ----
 
+def _current_url_or_none(sess):
+    """Best-effort page URL; never raises (used while persisting state
+    after a send, where a read failure must not lose the state)."""
+    try:
+        return sess.state().get("url")
+    except GWError:
+        return None
+
+
 def _dr_result(sess, args, run_dir, status, **extra):
     state = {
         "status": status,
         "page_id": sess.orca.page_id,
-        "conversation_url": sess.state().get("url"),
+        "conversation_url": _current_url_or_none(sess),
         "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     state.update(extra)
@@ -1303,6 +1608,19 @@ def cmd_dr_start(args):
     _prepare_send(sess, args, prompt, tool="deep_research")
     before_responses = sess.state().get("responseCount", 0)
     sess.send_and_confirm()
+    with after_send():
+        return _dr_start_after_send(sess, args, run_dir, prompt,
+                                    before_responses)
+
+
+def _plan_fingerprint(plan_text, response_count):
+    return {"plan_text_len": len(plan_text),
+            "plan_text_hash": hashlib.sha256(
+                plan_text.strip().encode("utf-8")).hexdigest(),
+            "plan_response_count": response_count}
+
+
+def _dr_start_after_send(sess, args, run_dir, prompt, before_responses):
     # wait for plan (response with 開始研究 button) or timeout
     deadline = time.time() + args.timeout
     plan_text = ""
@@ -1323,55 +1641,159 @@ def cmd_dr_start(args):
             if not sess.is_generating():
                 break
     Path(run_dir).mkdir(parents=True, exist_ok=True)
-    Path(run_dir, "plan.md").write_text(f"# Deep Research Plan\n\n{plan_text}\n",
-                                        encoding="utf-8")
+    if not plan_text.strip():
+        # fail closed: never write an empty plan.md or claim success
+        state = _dr_result(sess, args, run_dir, "PLAN_PENDING",
+                           prompt=prompt,
+                           plan_has_confirm_button=False,
+                           before_responses=before_responses)
+        return _finish(sess, args, fail("deep-research-start", "plan_timeout",
+            "Timed out waiting for Deep Research plan — prompt WAS sent; "
+            "poll status later", sent=True, **state))
+    plan_path = Path(run_dir, "plan.md")
+    _safe_write_text(str(plan_path), f"# Deep Research Plan\n\n{plan_text}\n")
+    plan_extra = _plan_fingerprint(plan_text,
+                                   sess.state().get("responseCount", 0))
     if args.auto_confirm:
-        ref = sess.find_ref("button", START_RESEARCH_RE, required=True,
-                            desc="開始研究 button")
-        sess.orca.click(ref)
+        _click_and_verify_dr_confirm(sess)
         has_confirm_btn = True
         state = _dr_result(sess, args, run_dir, "RESEARCHING",
-                           prompt=prompt, plan=str(Path(run_dir, "plan.md")),
-                           plan_has_confirm_button=True)
+                           prompt=prompt, plan=str(plan_path),
+                           plan_has_confirm_button=True, **plan_extra)
     else:
         state = _dr_result(sess, args, run_dir, "WAITING_PLAN_CONFIRM",
-                           prompt=prompt, plan=str(Path(run_dir, "plan.md")),
-                           plan_has_confirm_button=has_confirm_btn)
+                           prompt=prompt, plan=str(plan_path),
+                           plan_has_confirm_button=has_confirm_btn, **plan_extra)
     return _finish(sess, args, ok("deep-research-start", sent=True, **state))
 
 
-def _session_for_run(args, run_dir):
+def _session_for_run(args, run_dir, require_conversation=False):
+    """Re-attach to a persisted run, verifying account AND conversation.
+
+    - With a specific conversation URL: navigate there if needed, then
+      require the landed page to be that conversation in this account.
+    - Without one (empty or bare /app): only the run's own still-open tab
+      may be used; its account is verified, and if it now shows a specific
+      conversation that URL is bound into the state. If the tab is gone the
+      run is not recoverable (any other tab could be another conversation).
+    - require_conversation=True (fetch/confirm): the conversation URL must
+      already be persisted — it is never bound from the live tab here,
+      because the tab may have moved to another conversation since."""
     state = read_state(run_dir)
     sess = build_session(args)
-    if state.get("conversation_url"):
+    page_found = False
+    if not getattr(args, "page", None) and state.get("page_id"):
+        tab_ids = {t.get("browserPageId")
+                   for t in sess.orca.tab_list()}
+        if state["page_id"] in tab_ids:
+            sess.orca.page_id = state["page_id"]
+            page_found = True
+    conv_url = state.get("conversation_url") or ""
+    if conv_url and not validate_gemini_url(conv_url, sess.account_index):
+        raise GWError("invalid_conversation_url",
+                      f"Persisted conversation_url '{conv_url}' is not a "
+                      f"valid Gemini URL for this account")
+    if is_conversation_url(conv_url, sess.account_index):
         cur = sess.state().get("url") or ""
-        if cur.split("?")[0] != state["conversation_url"].split("?")[0]:
-            sess.orca.goto(state["conversation_url"])
+        if cur.split("?")[0] != conv_url.split("?")[0]:
+            sess.orca.goto(conv_url)
             sess.orca.wait_idle(15000)
+        sess.verify_page_target()
+        actual = sess.state().get("url") or ""
+        if (urlparse(actual).path.rstrip("/")
+                != urlparse(conv_url).path.rstrip("/")):
+            raise GWError("conversation_mismatch",
+                          f"Expected conversation '{conv_url}' but page "
+                          f"landed on '{actual}'", url=actual)
+        return sess, state
+    # no specific conversation recorded for this run
+    if not page_found and not getattr(args, "page", None):
+        raise GWError("run_not_recoverable",
+                      "Run has no conversation URL and its tab is gone; "
+                      "cannot tell which conversation it belongs to",
+                      sent=True)
+    sess.verify_page_target()
+    if require_conversation:
+        raise GWError("conversation_url_missing",
+                      "Run has no persisted conversation URL; run `status` "
+                      "first so the conversation can be bound")
+    live = sess.state().get("url") or ""
+    if is_conversation_url(live, sess.account_index):
+        state["conversation_url"] = live
     return sess, state
 
 
-def cmd_dr_confirm(args):
-    run_dir = check_output_path(args.run_dir)
-    sess, state = _session_for_run(args, run_dir)
+def _click_and_verify_dr_confirm(sess):
+    """Click 開始研究 once, then verify it registered: button gone or
+    generation started within 5s (else confirm_not_registered)."""
     ref = sess.find_ref("button", START_RESEARCH_RE)
     if not ref:
         raise GWError("confirm_button_not_found",
                       "開始研究 button not found — plan may already be confirmed or page changed")
     sess.orca.click(ref)
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if sess.is_generating() or \
+                not sess.find_ref("button", START_RESEARCH_RE):
+            return True
+        time.sleep(0.5)
+    raise GWError("confirm_not_registered",
+                  "Clicked 開始研究 but the button is still present and "
+                  "generation did not start")
+
+
+def cmd_dr_confirm(args):
+    run_dir = check_output_path(args.run_dir)
+    state = read_state(run_dir)
+    if state.get("status") not in ("WAITING_PLAN_CONFIRM", "PLAN_PENDING"):
+        raise GWError("invalid_state_transition",
+                      f"Cannot confirm a run in status "
+                      f"'{state.get('status')}'")
+    sess, state = _session_for_run(args, run_dir, require_conversation=True)
+    if state.get("status") == "PLAN_PENDING" or not state.get("plan_text_hash"):
+        # start timed out before the plan arrived: fingerprint the plan that
+        # is on the page NOW, before clicking, so status can later tell the
+        # unchanged plan apart from the finished report
+        plan_text = (sess.answer().get("text") or "").strip()
+        if not plan_text:
+            raise GWError("plan_not_ready",
+                          "No Deep Research plan visible yet; run `status` "
+                          "and confirm once the plan appears")
+        _safe_write_text(str(Path(run_dir, "plan.md")),
+                         f"# Deep Research Plan\n\n{plan_text}\n")
+        state.update(_plan_fingerprint(plan_text,
+                                       sess.state().get("responseCount", 0)))
+        state["plan"] = str(Path(run_dir, "plan.md"))
+    _click_and_verify_dr_confirm(sess)
     state["status"] = "RESEARCHING"
+    state["confirmed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     state["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     write_state(run_dir, state)
     return _finish(sess, args, ok("deep-research-confirm", **state))
 
 
-def _dr_progress(sess):
+def _dr_progress(sess, state=None):
     st = sess.state()
     ans = sess.answer()
     generating = sess.is_generating()
+    has_confirm_btn = bool(sess.find_ref("button", START_RESEARCH_RE))
     text = ans.get("text", "") or ""
-    done = (not generating) and bool(st.get("lastActions")) and len(text) > 200
+    done = (not generating and not has_confirm_btn
+            and bool(st.get("lastActions")) and len(text) > 200)
+    if done and state and state.get("status") == "RESEARCHING":
+        # an unchanged plan response is NOT the report — require new text.
+        # Without a plan fingerprint we cannot tell them apart: fail closed.
+        plan_hash = state.get("plan_text_hash")
+        if not plan_hash:
+            done = False
+        else:
+            cur_hash = hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+            cur_resp = st.get("responseCount", 0)
+            is_new_report = (cur_hash != plan_hash) or \
+                (cur_resp > (state.get("plan_response_count") or 0))
+            done = is_new_report
     return {"generating": generating, "text_len": len(text),
+            "has_confirm_btn": has_confirm_btn,
             "done": done, "text": text}
 
 
@@ -1379,15 +1801,35 @@ def cmd_dr_status(args):
     run_dir = check_output_path(args.run_dir)
     sess, state = _session_for_run(args, run_dir)
     deadline = time.time() + (args.timeout if args.wait else 0)
-    prog = _dr_progress(sess)
+    prog = _dr_progress(sess, state)
     while args.wait and not prog["done"] and time.time() < deadline:
         time.sleep(args.poll_interval)
         sess.detect_blocking_dialog()
-        prog = _dr_progress(sess)
-    state["status"] = "COMPLETED" if prog["done"] else (
-        "RESEARCHING" if prog["generating"] or state.get("status") != "COMPLETED"
-        else "COMPLETED")
-    if not prog["done"] and not prog["generating"] and state.get("status") == "RESEARCHING":
+        prog = _dr_progress(sess, state)
+    cur = state.get("status")
+    if cur == "PLAN_PENDING" and prog["text"].strip():
+        # the plan arrived after start timed out — recover it now
+        plan_text = prog["text"]
+        _safe_write_text(str(Path(run_dir, "plan.md")),
+                         f"# Deep Research Plan\n\n{plan_text}\n")
+        state["plan_text_hash"] = hashlib.sha256(
+            plan_text.strip().encode("utf-8")).hexdigest()
+        state["plan_text_len"] = len(plan_text)
+        state["plan_response_count"] = sess.state().get("responseCount", 0)
+        state["plan_has_confirm_button"] = prog["has_confirm_btn"]
+        state["status"] = "WAITING_PLAN_CONFIRM"
+        cur = state["status"]
+    # Strict transitions: only an already-RESEARCHING run may complete —
+    # never jump from a pre-research status straight to COMPLETED.
+    if cur == "COMPLETED":
+        state["status"] = "COMPLETED"
+    elif cur == "RESEARCHING":
+        state["status"] = "COMPLETED" if prog["done"] else "RESEARCHING"
+    elif cur in ("WAITING_PLAN_CONFIRM", "PLAN_PENDING", "ONBOARDING_REQUIRED"):
+        pass  # keep pre-research status; confirm is a separate step
+    elif prog["done"]:
+        state["status"] = "COMPLETED"
+    elif prog["generating"]:
         state["status"] = "RESEARCHING"
     state["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     state["progress"] = {k: v for k, v in prog.items() if k != "text"}
@@ -1397,22 +1839,22 @@ def cmd_dr_status(args):
 
 def cmd_dr_fetch(args):
     run_dir = check_output_path(args.run_dir)
-    sess, state = _session_for_run(args, run_dir)
+    sess, state = _session_for_run(args, run_dir, require_conversation=True)
     if state.get("status") != "COMPLETED":
         raise GWError("not_completed",
                       f"Run status is '{state.get('status')}', not COMPLETED — refusing to fetch")
     ans = sess.answer()
     text = ans.get("text", "")
-    Path(run_dir, "report.md").write_text(f"# Deep Research Report\n\n{text}\n",
-                                          encoding="utf-8")
+    _safe_write_text(str(Path(run_dir, "report.md")),
+                     f"# Deep Research Report\n\n{text}\n")
     sources = []
     srcs = sess.orca.eval_json(
         "JSON.stringify([...document.querySelectorAll('model-response a[href]')]"
         ".map(a=>({title:(a.innerText||'').trim(),url:a.href})).filter(s=>s.url.startsWith('http')))"
     ) or []
     sources = [s for s in srcs if s.get("title")]
-    Path(run_dir, "sources.json").write_text(
-        json.dumps(sources, ensure_ascii=False, indent=2), encoding="utf-8")
+    _safe_write_text(str(Path(run_dir, "sources.json")),
+                     json.dumps(sources, ensure_ascii=False, indent=2))
     exported = None
     if args.export_docs:
         exported = "not_attempted_no_api"  # placeholder — Docs export needs orca docs tooling
@@ -1441,33 +1883,53 @@ JSON.stringify((() => {
 def _download_video(sess, out_dir):
     out_dir = check_output_path(out_dir)
     Path(out_dir).mkdir(parents=True, exist_ok=True)
-    # 1) captured blob (video mime)
-    blob_index = sess.captured_blob_index()
-    for bi, e in enumerate(blob_index):
-        if not (e.get("type") or "").startswith("video"):
-            continue
-        cand = sess.fetch_captured_blob_b64(bi)
-        if cand and cand.get("b64"):
-            raw = base64.b64decode(cand["b64"])
-            if valid_mp4_header(raw):
-                fn = Path(out_dir) / f"gemini_video_{int(time.time())}.mp4"
-                fn.write_bytes(raw)
-                return {"path": str(fn), "bytes": len(raw), "source": "captured_blob"}
-    # 2) fetch video src
+
+    def _save(raw, source, meta=None):
+        if meta and meta.get("size") is not None \
+                and len(raw) != int(meta["size"]):
+            return None  # truncated transfer — never save partial video
+        if not valid_mp4_header(raw):
+            return None
+        fn = Path(out_dir) / f"gemini_video_{int(time.time())}.mp4"
+        _safe_write_bytes(str(fn), raw)
+        return {"path": str(fn), "bytes": len(raw), "source": source}
+
     cands = _video_candidates(sess)
-    for v in cands.get("videos", []):
-        src = v.get("src") or ""
-        if not src.startswith("http") and not src.startswith("blob:"):
-            continue
-        if src.startswith("blob:"):
-            continue  # blob fetch may fail; captured blobs already tried
-        res = sess.fetch_url_b64(src)
-        if res and res.get("b64"):
-            raw = base64.b64decode(res["b64"])
-            if valid_mp4_header(raw):
-                fn = Path(out_dir) / f"gemini_video_{int(time.time())}.mp4"
-                fn.write_bytes(raw)
-                return {"path": str(fn), "bytes": len(raw), "source": "fetch"}
+    srcs = [(v.get("src") or "") for v in cands.get("videos", [])]
+    srcs = [s for s in srcs if s]
+    blob_index = sess.captured_blob_index()
+
+    # 1) for each current <video> src: exact captured-blob match, else
+    #    in-page fetch (blob: fetch works inside the page — don't skip it)
+    for src in srcs:
+        for bi, e in enumerate(blob_index):
+            if e.get("url") == src:
+                cand = sess.fetch_captured_blob_b64(bi)
+                if cand and cand.get("b64"):
+                    res = _save(base64.b64decode(cand["b64"]),
+                                "captured_blob", cand)
+                    if res:
+                        return res
+        if src.startswith("blob:") or src.startswith("http"):
+            res = sess.fetch_url_b64(src)
+            if res and res.get("b64"):
+                out = _save(base64.b64decode(res["b64"]), "fetch", res)
+                if out:
+                    return out
+
+    # 2) only when the page shows no video src at all: newest captured
+    #    video blob
+    if not srcs:
+        for bi in range(len(blob_index) - 1, -1, -1):
+            e = blob_index[bi]
+            if not (e.get("type") or "").startswith("video"):
+                continue
+            cand = sess.fetch_captured_blob_b64(bi)
+            if cand and cand.get("b64"):
+                res = _save(base64.b64decode(cand["b64"]),
+                            "captured_blob", cand)
+                if res:
+                    return res
     return None
 
 
@@ -1491,8 +1953,17 @@ def cmd_video(args):
     sess.install_blob_tap(reset=True)
     before_responses = sess.state().get("responseCount", 0)
     sess.send_and_confirm()
+    with after_send():
+        return _video_after_send(sess, args, run_dir, out_dir, prompt,
+                                 before_responses)
+
+
+def _video_after_send(sess, args, run_dir, out_dir, prompt, before_responses):
+    # every GENERATING state carries min_responses so video-fetch can
+    # never mistake an older video in the same conversation for this one
+    pending = {"prompt": prompt, "min_responses": before_responses + 1}
     if not args.wait:
-        state = _dr_result(sess, args, run_dir, "GENERATING", prompt=prompt)
+        state = _dr_result(sess, args, run_dir, "GENERATING", **pending)
         return _finish(sess, args, ok("video", sent=True, **state))
     def vid_done():
         if sess.state().get("responseCount", 0) < before_responses + 1:
@@ -1502,24 +1973,40 @@ def cmd_video(args):
         return ready and not sess.is_generating()
     if not sess.wait_completion(args.timeout, is_done_extra=vid_done,
                                 poll_interval=10.0,
-                                min_responses=before_responses + 1):
-        state = _dr_result(sess, args, run_dir, "GENERATING", prompt=prompt)
+                                min_responses=before_responses + 1,
+                                already_active=True):
+        state = _dr_result(sess, args, run_dir, "GENERATING", **pending)
         return _finish(sess, args, ok("video", sent=True, timed_out=True, **state))
     dl = _download_video(sess, out_dir)
     if not dl:
-        state = _dr_result(sess, args, run_dir, "GENERATING", prompt=prompt,
+        state = _dr_result(sess, args, run_dir, "GENERATING", **pending,
                            note="video ready signal seen but download failed")
         return _finish(sess, args, fail("video", "download_failed",
             "Video appeared ready but bytes could not be extracted; state persisted, retry video-fetch.",
             sent=True, **state))
-    state = _dr_result(sess, args, run_dir, "COMPLETED", prompt=prompt)
+    state = _dr_result(sess, args, run_dir, "COMPLETED", **pending)
     return _finish(sess, args, ok("video", sent=True, video=dl, **state))
 
 
 def cmd_video_fetch(args):
     run_dir = check_output_path(args.run_dir)
     out_dir = check_output_path(args.out_dir)
+    state = read_state(run_dir)
+    if state.get("status") not in ("GENERATING", "COMPLETED"):
+        raise GWError("invalid_state_transition",
+                      f"Cannot fetch a video run in status "
+                      f"'{state.get('status')}'")
+    if not state.get("min_responses"):
+        raise GWError("video_state_incomplete",
+                      "Run state has no min_responses; cannot tell this "
+                      "video apart from older ones — refusing to fetch")
     sess, state = _session_for_run(args, run_dir)
+    min_resps = state.get("min_responses")
+    cur_resps = sess.state().get("responseCount", 0)
+    if cur_resps < int(min_resps):
+        raise GWError("video_not_ready",
+                      f"Only {cur_resps} responses present, waiting for "
+                      f"response #{min_resps}")
     dl = _download_video(sess, out_dir)
     if not dl:
         c = _video_candidates(sess)
@@ -1580,7 +2067,7 @@ def split(src, segments, fmt):
             if pkt.dts is None:
                 continue
             t = float(pkt.pts * ist.time_base) if pkt.pts is not None else start
-            if t < start - 0.5:
+            if t < start - 1e-6:
                 continue
             if t >= end:
                 break
@@ -1595,6 +2082,8 @@ def split(src, segments, fmt):
             pkt.stream = ost
             oc.mux(pkt)
         oc.close(); ic.close()
+        if base_pts is None:
+            raise SystemExit(f"empty audio segment: {seg['out']}")
     return {"ok": True}
 
 spec = json.loads(sys.argv[1])
@@ -1674,58 +2163,104 @@ def _split_segments(src, segments, fmt, ext):
             proc = subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-ss", str(seg["start_s"]),
                  "-t", str(seg["end_s"] - seg["start_s"]), "-i", src,
-                 "-c", "copy", seg["out"]],
+                 "-map", "0:a:0", "-c", "copy", seg["out"]],
                 capture_output=True, text=True, timeout=300)
             if proc.returncode != 0:
                 raise GWError("audio_split_failed",
                               f"ffmpeg failed: {proc.stderr[-300:]}")
+            if not (os.path.isfile(seg["out"])
+                    and os.path.getsize(seg["out"]) > 0):
+                raise GWError("audio_split_failed",
+                              f"ffmpeg produced empty segment: {seg['out']}")
         return
     _av_call({"mode": "split", "src": src, "segments": segments, "format": fmt},
              timeout=600)
 
 
+PLAN_TOLERANCE_S = 0.1
+
+
+def _compute_split_plan(size_bytes, duration_s, max_mb, max_minutes):
+    """Top-level (pre-bisection) segments as [[start_s, end_s], ...].
+    A single [[0, duration]] means "no split needed"."""
+    target_bytes = int(max_mb * 0.95 * 1024 * 1024)
+    hard_bytes = int(max_mb * 1024 * 1024)
+    if size_bytes <= hard_bytes and (
+            max_minutes <= 0 or duration_s <= max_minutes * 60):
+        return [[0.0, duration_s]]
+    if duration_s <= 0:
+        # no duration probe -> cannot time-split; fail closed
+        raise GWError("audio_probe_failed",
+                      "Cannot determine audio duration to split")
+    n_size = math.ceil(size_bytes / target_bytes)
+    n_time = (math.ceil(duration_s / (max_minutes * 60.0))
+              if max_minutes > 0 else 1)
+    n_chunks = max(n_size, n_time)
+    seg_dur = duration_s / n_chunks
+    return [[seg_dur * i, duration_s if i == n_chunks - 1 else seg_dur * (i + 1)]
+            for i in range(n_chunks)]
+
+
+def plan_audio_split(src_path, max_mb=100.0, max_minutes=0.0):
+    """Read-only: the top-level split plan split_audio_file would use."""
+    src_path = normalize_input_path(src_path)
+    return _compute_split_plan(os.path.getsize(src_path),
+                               _probe_duration(src_path), max_mb, max_minutes)
+
+
+def _plans_match(a, b):
+    if not isinstance(a, list) or not isinstance(b, list) or len(a) != len(b):
+        return False
+    try:
+        return all(abs(float(x[0]) - float(y[0])) <= PLAN_TOLERANCE_S
+                   and abs(float(x[1]) - float(y[1])) <= PLAN_TOLERANCE_S
+                   for x, y in zip(a, b))
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
 def split_audio_file(src_path, chunks_dir, max_mb=100.0, max_minutes=0.0,
-                     _depth=0):
+                     _depth=0, expected_plan=None):
     """Split audio into balanced <=max_mb (and <=max_minutes) stream-copy chunks.
 
     Returns [{index, total, path, start_s, end_s, duration_s, bytes}].
-    VBR overflow: any chunk >hard_bytes is bisected recursively (depth<=3)."""
+    VBR overflow: any chunk >hard_bytes is bisected recursively (depth<=3).
+    expected_plan (resume): the plan recorded by the earlier run; compared
+    BEFORE any chunk file is written, so a mismatch never clobbers chunks."""
     src_path = normalize_input_path(src_path)
     chunks_dir = check_output_path(chunks_dir)
-    Path(chunks_dir).mkdir(parents=True, exist_ok=True)
-    target_bytes = int(max_mb * 0.95 * 1024 * 1024)
     hard_bytes = int(max_mb * 1024 * 1024)
     size_bytes = os.path.getsize(src_path)
     duration_s = _probe_duration(src_path)
+    plan = _compute_split_plan(size_bytes, duration_s, max_mb, max_minutes)
+    if expected_plan is not None and not _plans_match(plan, expected_plan):
+        raise GWError("resume_mismatch",
+                      "Audio split plan differs from the earlier run; use a "
+                      "new --work-dir or omit --resume")
+    Path(chunks_dir).mkdir(parents=True, exist_ok=True)
 
-    if size_bytes <= hard_bytes and (
-            max_minutes <= 0 or duration_s <= max_minutes * 60):
+    if len(plan) == 1:
         return [{"index": 1, "total": 1, "path": src_path, "start_s": 0.0,
                  "end_s": duration_s, "duration_s": duration_s,
                  "bytes": size_bytes}]
 
-    n_size = math.ceil(size_bytes / target_bytes)
-    n_time = (math.ceil(duration_s / (max_minutes * 60.0))
-              if max_minutes > 0 and duration_s > 0 else 1)
-    n_chunks = max(n_size, n_time)
-    seg_dur = (duration_s / n_chunks) if duration_s > 0 else 0.0
     fmt, ext = _container_fmt(src_path)
-
-    segments = []
-    for i in range(n_chunks):
-        start = seg_dur * i
-        end = duration_s if i == n_chunks - 1 else seg_dur * (i + 1)
-        segments.append({"start_s": start, "end_s": end,
-                         "out": str(Path(chunks_dir) /
-                                    f"{Path(src_path).stem}_chunk_{i+1:02d}{ext}")})
-    if duration_s <= 0:
-        # no duration probe -> cannot time-split; fail closed
-        raise GWError("audio_probe_failed",
-                      f"Cannot determine duration of {src_path} to split")
+    segments = [{"start_s": start, "end_s": end,
+                 "out": str(Path(chunks_dir) /
+                            f"{Path(src_path).stem}_chunk_{i+1:02d}{ext}")}
+                for i, (start, end) in enumerate(plan)]
+    for seg in segments:
+        check_output_path(seg["out"])
+        if os.path.islink(seg["out"]):
+            raise GWError("forbidden_output_path",
+                          f"Refusing to write through symlink: {seg['out']}")
     _split_segments(src_path, segments, fmt, ext)
 
     chunks = []
     for i, seg in enumerate(segments):
+        if not os.path.isfile(seg["out"]):
+            raise GWError("audio_split_failed",
+                          f"Splitter produced no file: {seg['out']}")
         sz = os.path.getsize(seg["out"])
         if sz > hard_bytes:
             if _depth >= 3:
@@ -1760,40 +2295,141 @@ def _default_transcribe_prompt(language):
             "Mark unclear words as [inaudible].")
 
 
+def _audio_fingerprint(src):
+    h = hashlib.sha256()
+    with open(src, "rb") as f:
+        for blk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(blk)
+    return {"size": os.path.getsize(src), "sha256": h.hexdigest()}
+
+
 def cmd_transcribe(args):
     src = normalize_input_path(args.audio)
     out_path = check_output_path(args.out)
+    if same_file(out_path, src):
+        raise GWError("forbidden_output_path",
+                      "Output path must not overwrite source audio")
+    if same_file(out_path, getattr(args, "prompt_file", None)):
+        raise GWError("forbidden_output_path",
+                      "Output path must not overwrite prompt file")
     work_dir = check_output_path(
         args.work_dir or str(Path(out_path).parent / f".transcribe_{Path(src).stem}"))
     Path(work_dir).mkdir(parents=True, exist_ok=True)
     t0 = time.time()
 
-    chunks = split_audio_file(src, work_dir, args.max_mb, args.max_minutes)
+    fp = _audio_fingerprint(src)
+    prompt = load_prompt(args) or _default_transcribe_prompt(args.language)
+    prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     state_path = Path(work_dir, "transcribe_state.json")
+
+    old = None
+    if state_path.is_file() and args.resume:
+        # validate EVERYTHING before split_audio_file touches the chunks dir
+        old = json.loads(state_path.read_text(encoding="utf-8"))
+        def _mismatch():
+            raise GWError("resume_mismatch",
+                          "Existing transcribe_state.json does not match "
+                          "current audio/settings; use a new --work-dir or "
+                          "omit --resume")
+        if old.get("fingerprint") != fp:
+            _mismatch()
+        if (old.get("max_mb") != args.max_mb
+                or old.get("max_minutes") != args.max_minutes
+                or old.get("model") != args.model
+                or old.get("thinking") != args.thinking
+                or old.get("account_index") != args.account_index
+                or old.get("language") != args.language
+                or old.get("prompt_hash") != prompt_hash):
+            _mismatch()
+        if not old.get("plan"):
+            _mismatch()  # no recorded split plan -> cannot prove same chunks
+
+    # the recorded plan (resume) or a fresh one is checked inside
+    # split_audio_file BEFORE any chunk is written
+    plan = (old["plan"] if old is not None
+            else plan_audio_split(src, args.max_mb, args.max_minutes))
+    chunks = split_audio_file(src, work_dir, args.max_mb, args.max_minutes,
+                              expected_plan=plan)
     state = {"audio": src, "out": out_path, "work_dir": work_dir,
+             "fingerprint": fp, "prompt_hash": prompt_hash, "plan": plan,
              "account_index": args.account_index,
+             "max_mb": args.max_mb, "max_minutes": args.max_minutes,
+             "language": args.language,
              "model": args.model, "thinking": args.thinking,
              "chunks": {str(c["index"]): {**c, "status": "PENDING"}
                         for c in chunks},
              "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-    if state_path.is_file() and args.resume:
-        old = json.loads(state_path.read_text(encoding="utf-8"))
-        for k, v in (old.get("chunks") or {}).items():
-            if k in state["chunks"] and v.get("status") == "COMPLETED":
+
+    def _dump_state():
+        _safe_write_text(str(state_path),
+                         json.dumps(state, ensure_ascii=False, indent=2))
+
+    if old is not None:
+        old_chunks = old.get("chunks") or {}
+        if set(old_chunks) != set(state["chunks"]):
+            _mismatch()
+        for k, c in state["chunks"].items():
+            oc = old_chunks[k]
+            if (abs(oc.get("start_s", -1) - c["start_s"]) > 0.1
+                    or abs(oc.get("end_s", -1) - c["end_s"]) > 0.1):
+                _mismatch()
+        for k, v in old_chunks.items():
+            if v.get("status") == "COMPLETED":
                 cf = Path(work_dir, f"chunk_{int(k):02d}.txt")
                 if cf.is_file() and cf.read_text(encoding="utf-8").strip():
-                    state["chunks"][k]["status"] = "COMPLETED"
-                    state["chunks"][k]["file"] = str(cf)
-    Path(work_dir, "transcribe_state.json").write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+                    state["chunks"][k].update(status="COMPLETED",
+                                              file=str(cf))
+            elif v.get("status") == "GENERATING":
+                state["chunks"][k].update(
+                    status="GENERATING", sent=v.get("sent", True),
+                    conversation_url=v.get("conversation_url"),
+                    page_id=v.get("page_id"))
+    _dump_state()
 
-    prompt = load_prompt(args) or _default_transcribe_prompt(args.language)
     sess = build_session(args)
     attachment_names = [c["path"] for c in chunks] + [src]
 
     for c in chunks:
         k = str(c["index"])
-        if state["chunks"][k]["status"] == "COMPLETED":
+        ch_state = state["chunks"][k]
+        if ch_state.get("status") == "COMPLETED":
+            continue
+        if ch_state.get("status") == "GENERATING" and ch_state.get("sent"):
+            # previously sent — NEVER resend; try to recover the
+            # in-flight conversation via its persisted URL
+            conv_url = ch_state.get("conversation_url") or ""
+            if not (validate_gemini_url(conv_url, sess.account_index)
+                    and re.search(r"/app/[0-9a-zA-Z]", conv_url)):
+                raise GWError("chunk_in_flight",
+                              f"Chunk {c['index']} was previously sent "
+                              "(GENERATING) without a recoverable "
+                              "conversation URL; refusing to resend",
+                              chunk=c["index"], sent=True)
+            sess.orca.goto(conv_url)
+            sess.orca.wait_idle(15000)
+            sess.verify_page_target()
+            actual = sess.state().get("url") or ""
+            if (urlparse(actual).path.rstrip("/")
+                    != urlparse(conv_url).path.rstrip("/")):
+                raise GWError("conversation_mismatch",
+                              f"Expected conversation '{conv_url}' but page "
+                              f"landed on '{actual}'", url=actual)
+            done = sess.wait_completion(args.timeout, poll_interval=5.0,
+                                        min_responses=1, already_active=True)
+            if not done:
+                ch_state["conversation_url"] = sess.state().get("url")
+                _dump_state()
+                return _finish(sess, args, fail("transcribe", "timeout",
+                    f"Chunk {c['index']}/{c['total']} still generating — "
+                    "state persisted, re-run with --resume",
+                    chunk=c["index"], sent=True))
+            text = clean_transcript_text(sess.answer().get("text", ""),
+                                         attachment_names)
+            cf = Path(work_dir, f"chunk_{c['index']:02d}.txt")
+            _safe_write_text(str(cf), text)
+            ch_state.update(status="COMPLETED", file=str(cf),
+                            chars=len(text))
+            _dump_state()
             continue
         sess.orca.goto(gemini_app_url(sess.account_index))  # fresh per chunk
         sess.orca.wait_idle(15000)
@@ -1804,22 +2440,50 @@ def cmd_transcribe(args):
             sess.set_model(args.model)
         if args.thinking:
             sess.set_thinking(args.thinking)
+        sess.verify_page_target()
+        if sess.state().get("stopCount", 0) > 0:
+            raise GWError("page_busy",
+                          "Page is already generating; refusing to send",
+                          sent=False)
         sess.attach_file(c["path"])
         sess.insert_prompt(prompt if len(chunks) == 1 else
                            f"{prompt}\n（這是第 {c['index']}/{c['total']} 段，"
                            f"時間範圍 {int(c['start_s']//60)}:{int(c['start_s']%60):02d} "
                            f"起）")
         before = sess.state().get("responseCount", 0)
-        sess.send_and_confirm()
-        done = sess.wait_completion(args.timeout, poll_interval=5.0,
-                                    min_responses=before + 1)
-        state["chunks"][k]["status"] = "GENERATING" if not done else "FAILED"
+
+        def _persist_sent():
+            # write GENERATING/sent=True FIRST (no page reads), then try to
+            # add the URL best-effort — a second timeout while reading the
+            # page must never leave this chunk PENDING (= resend on resume)
+            ch_state.update(status="GENERATING", sent=True,
+                            page_id=sess.orca.page_id)
+            ch_state.setdefault("conversation_url", None)
+            _dump_state()
+            url = _current_url_or_none(sess)
+            if url:
+                ch_state["conversation_url"] = url
+                _dump_state()
+
+        try:
+            sess.send_and_confirm()
+        except GWError as e:
+            if e.detail.get("sent"):
+                _persist_sent()
+            raise
+        with after_send():
+            _persist_sent()
+            done = sess.wait_completion(args.timeout, poll_interval=5.0,
+                                        min_responses=before + 1,
+                                        already_active=True)
+            url = _current_url_or_none(sess)
+            if url:
+                ch_state["conversation_url"] = url
         if not done:
-            state["chunks"][k]["note"] = (
+            ch_state["note"] = (
                 "timeout after send; do NOT resend — `read` the conversation "
                 f"or resume later ({sess.state().get('url')})")
-            Path(work_dir, "transcribe_state.json").write_text(
-                json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            _dump_state()
             return _finish(sess, args, fail("transcribe", "timeout",
                 f"Chunk {c['index']}/{c['total']} sent but timed out — "
                 "state persisted, re-run with --resume",
@@ -1827,12 +2491,11 @@ def cmd_transcribe(args):
         text = clean_transcript_text(sess.answer().get("text", ""),
                                      attachment_names)
         cf = Path(work_dir, f"chunk_{c['index']:02d}.txt")
-        cf.write_text(text, encoding="utf-8")
-        state["chunks"][k].update(status="COMPLETED", file=str(cf),
-                                  chars=len(text))
+        _safe_write_text(str(cf), text)
+        ch_state.update(status="COMPLETED", file=str(cf),
+                        chars=len(text))
         state["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        Path(work_dir, "transcribe_state.json").write_text(
-            json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        _dump_state()
 
     # merge
     parts = []
@@ -1849,8 +2512,7 @@ def cmd_transcribe(args):
         else:
             parts.append(body)
     merged = "\n\n".join(parts) + "\n"
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    Path(out_path).write_text(merged, encoding="utf-8")
+    _safe_write_text(args.out, merged)
 
     if not args.keep_chunks:
         for c in chunks:
@@ -1862,8 +2524,7 @@ def cmd_transcribe(args):
 
     state["status"] = "COMPLETED"
     state["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    Path(work_dir, "transcribe_state.json").write_text(
-        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    _dump_state()
     return _finish(sess, args, ok("transcribe",
         audio=src, chunks=len(chunks), total_chars=len(merged),
         elapsed_s=round(time.time() - t0, 1), model=args.model,
