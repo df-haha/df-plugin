@@ -2364,6 +2364,37 @@ def cmd_transcribe(args):
         _safe_write_text(str(state_path),
                          json.dumps(state, ensure_ascii=False, indent=2))
 
+    def _collect_chunk(c, ch_state, min_responses, timeout_msg):
+        """Wait for an already-sent chunk and save it. Runs entirely under
+        after_send(): any failure keeps sent=True, and the chunk stays
+        GENERATING on disk so --resume never resends it."""
+        with after_send():
+            done = sess.wait_completion(args.timeout, poll_interval=5.0,
+                                        min_responses=min_responses,
+                                        already_active=True)
+            url = _current_url_or_none(sess)
+            if is_conversation_url(url, sess.account_index):
+                ch_state["conversation_url"] = url
+            if not done:
+                ch_state["note"] = (
+                    "timeout after send; do NOT resend — `read` the "
+                    "conversation or resume later "
+                    f"({ch_state.get('conversation_url')})")
+                _dump_state()
+                return fail("transcribe", "timeout",
+                            f"Chunk {c['index']}/{c['total']} {timeout_msg} — "
+                            "state persisted, re-run with --resume",
+                            chunk=c["index"], sent=True)
+            text = clean_transcript_text(sess.answer().get("text", ""),
+                                         attachment_names)
+            cf = Path(work_dir, f"chunk_{c['index']:02d}.txt")
+            _safe_write_text(str(cf), text)
+            ch_state.update(status="COMPLETED", file=str(cf),
+                            chars=len(text))
+            state["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            _dump_state()
+            return None
+
     if old is not None:
         old_chunks = old.get("chunks") or {}
         if set(old_chunks) != set(state["chunks"]):
@@ -2414,22 +2445,9 @@ def cmd_transcribe(args):
                 raise GWError("conversation_mismatch",
                               f"Expected conversation '{conv_url}' but page "
                               f"landed on '{actual}'", url=actual)
-            done = sess.wait_completion(args.timeout, poll_interval=5.0,
-                                        min_responses=1, already_active=True)
-            if not done:
-                ch_state["conversation_url"] = sess.state().get("url")
-                _dump_state()
-                return _finish(sess, args, fail("transcribe", "timeout",
-                    f"Chunk {c['index']}/{c['total']} still generating — "
-                    "state persisted, re-run with --resume",
-                    chunk=c["index"], sent=True))
-            text = clean_transcript_text(sess.answer().get("text", ""),
-                                         attachment_names)
-            cf = Path(work_dir, f"chunk_{c['index']:02d}.txt")
-            _safe_write_text(str(cf), text)
-            ch_state.update(status="COMPLETED", file=str(cf),
-                            chars=len(text))
-            _dump_state()
+            err = _collect_chunk(c, ch_state, 1, "still generating")
+            if err:
+                return _finish(sess, args, err)
             continue
         sess.orca.goto(gemini_app_url(sess.account_index))  # fresh per chunk
         sess.orca.wait_idle(15000)
@@ -2461,7 +2479,7 @@ def cmd_transcribe(args):
             ch_state.setdefault("conversation_url", None)
             _dump_state()
             url = _current_url_or_none(sess)
-            if url:
+            if is_conversation_url(url, sess.account_index):
                 ch_state["conversation_url"] = url
                 _dump_state()
 
@@ -2473,29 +2491,9 @@ def cmd_transcribe(args):
             raise
         with after_send():
             _persist_sent()
-            done = sess.wait_completion(args.timeout, poll_interval=5.0,
-                                        min_responses=before + 1,
-                                        already_active=True)
-            url = _current_url_or_none(sess)
-            if url:
-                ch_state["conversation_url"] = url
-        if not done:
-            ch_state["note"] = (
-                "timeout after send; do NOT resend — `read` the conversation "
-                f"or resume later ({sess.state().get('url')})")
-            _dump_state()
-            return _finish(sess, args, fail("transcribe", "timeout",
-                f"Chunk {c['index']}/{c['total']} sent but timed out — "
-                "state persisted, re-run with --resume",
-                chunk=c["index"], sent=True))
-        text = clean_transcript_text(sess.answer().get("text", ""),
-                                     attachment_names)
-        cf = Path(work_dir, f"chunk_{c['index']:02d}.txt")
-        _safe_write_text(str(cf), text)
-        ch_state.update(status="COMPLETED", file=str(cf),
-                        chars=len(text))
-        state["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        _dump_state()
+        err = _collect_chunk(c, ch_state, before + 1, "sent but timed out")
+        if err:
+            return _finish(sess, args, err)
 
     # merge
     parts = []

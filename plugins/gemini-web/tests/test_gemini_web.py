@@ -2420,6 +2420,42 @@ class Round3SendStateTests(unittest.TestCase):
     def test_confirmed_send_then_state_timeout_keeps_generating(self):
         self._run(send_raises=False)
 
+    def test_answer_read_failure_after_wait_keeps_sent_and_generating(self):
+        mo = MockOrca()
+
+        def boom(s):
+            raise gw.GWError("orca_timeout", "eval timed out")
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d, "a.m4a"); src.write_bytes(b"x" * 100)
+            wd = Path(d, "wd")
+            chunks = [{"index": 1, "total": 1, "path": str(src),
+                       "start_s": 0.0, "end_s": 15.0, "duration_s": 15.0,
+                       "bytes": 100}]
+            patches = TranscribeResumeTests._patch_session(self, mo) + [
+                mock.patch.object(gw, "split_audio_file",
+                                  lambda *a, **k: chunks),
+                mock.patch.object(gw, "plan_audio_split",
+                                  lambda *a, **k: [[0.0, 15.0]]),
+                mock.patch.object(gw.GeminiSession, "send_and_confirm",
+                                  lambda s: True),
+                mock.patch.object(gw.GeminiSession, "wait_completion",
+                                  lambda s, t, **k: True),
+                mock.patch.object(gw.GeminiSession, "answer", boom),
+            ]
+            import contextlib
+            with contextlib.ExitStack() as st:
+                for pt in patches:
+                    st.enter_context(pt)
+                with self.assertRaises(gw.GWError) as cm:
+                    gw.cmd_transcribe(TranscribeResumeTests._args(
+                        self, str(src), str(Path(d, "t.txt")),
+                        work_dir=str(wd)))
+            self.assertTrue(cm.exception.detail.get("sent"))
+            saved = json.loads((wd / "transcribe_state.json").read_text())
+            self.assertEqual(saved["chunks"]["1"]["status"], "GENERATING")
+            self.assertEqual(saved["chunks"]["1"]["conversation_url"],
+                             "https://gemini.google.com/app/abc")
+
     def test_image_post_send_error_marks_sent(self):
         mo = MockOrca()
         flag = {"sent": False}
