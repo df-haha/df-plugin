@@ -30,7 +30,7 @@ claude plugin install decision-wiki
 codex plugin marketplace add ./
 ```
 
-然後在 Codex CLI 內開 `/plugins`，從 `df-haha Plugins` 安裝任一 plugin；Codex marketplace 目前列出 20 個 plugins。安裝後可在 `/skills` 或以 `$<skill-name>`／自然語言觸發各 skill。`markitdown` 也已補上 Codex skill；它首次使用若未安裝 CLI，會先要求安裝授權。
+然後在 Codex CLI 內開 `/plugins`，從 `df-haha Plugins` 安裝任一 plugin；Codex marketplace 目前列出 21 個 plugins。安裝後可在 `/skills` 或以 `$<skill-name>`／自然語言觸發各 skill。`markitdown` 也已補上 Codex skill；它首次使用若未安裝 CLI，會先要求安裝授權。
 
 ## Insane Review 與 Deep Research
 
@@ -73,6 +73,7 @@ Deep Research 會使用已登入的 ChatGPT 訂閱網頁，不使用 OpenAI API 
 | **gpu-cloud-finetune** | 租雲端 GPU 的實戰手冊 — Colab CLI／gputw.ai／RunPod 三平台的開機、傳檔、停機與踩坑表；Hugging Face 釘版下載、vLLM 公平測模型、Unsloth QLoRA 微調、FP8／4-bit／GGUF 量化；三條互相獨立的停機保險（dead-man），避免機器空轉扣錢、結果丟失。附 API 腳本範本（金鑰只讀環境變數）。支援 Claude Code 與 Codex。 |
 | **workhub-inbox** | 外部待辦同步進 Work Hub（PM 系統）個人待辦收件匣 — v1 接 **daily-agenda** 從 LINE／Outlook 信件／行事曆整理的待辦；寫入全程由腳本直接呼叫 Work Hub MCP 端點、不經 AI（待辦標題屬不可信內容）；預設試跑、`--apply` 才寫入並有單次上限；以來源＋去重鍵判斷，重跑不重複；agenda 標完成時 PM 跟著勾完成，使用者在 PM 改的內容不會被覆蓋。需 Node 22+。 |
 | **devin-cli** | 把工作派給 Devin CLI（`devin -p` 非互動模式）— 寫 code、修 bug、code review、偵察問答四種模式（`ask`／`review`／`edit`／`code`），各自綁定權限與預設模型。包裝腳本 `devin-run.sh` 固定帶安全旗標、存回覆與完整紀錄（含 token 用量），並把靜默失敗轉成明確結束碼：有步驟被拒（3）、沒有回覆（4）、唯讀模式卻改了檔（5）、`.git` 設定或 hooks 被改（6，之後先別跑 git）、git 狀態判讀不了而未執行（7）、逾時（124）。工作區信任檢查預設保留，自己的 repo 才加 `--trust` 略過。附固定禁令段（禁 MCP、禁 commit／push、禁碰機密檔）、模型代號速查與 CLI help 原文。不含 Devin 雲端 session。需先安裝並登入 Devin CLI。 |
+| **gemini-web** | 透過 Orca 內嵌瀏覽器驅動已登入的 Gemini 網頁版 — 問答＋模型/思考等級切換、歷史對話讀取、生圖並下載原圖、Deep Research 四段式狀態機（計畫確認→研究→取報告）、本機檔案上傳（原生 orca-ide 優先）、影片生成與 video-fetch 續傳下載、音檔轉錄 transcribe（>100MB 自動切割＋斷點續傳）、--account-index 多帳號切換。純 Python stdlib 腳本，WSL 路徑硬防護、送出一次原則、對話框 fail-closed。無 Orca 環境附 chrome-use 降級參考。 |
 
 ## 授權
 

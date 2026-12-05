@@ -1,0 +1,17 @@
+{
+  "name": "gemini-web",
+  "version": "1.0.0",
+  "description": "透過 Orca 內嵌瀏覽器驅動已登入的 Gemini 網頁版——問答、模型／思考切換、上傳本機檔案、音檔逐字轉錄（transcribe）、生圖下載原圖、Deep Research、影片生成，支援 --account-index 多帳號",
+  "author": {
+    "name": "df-haha"
+  },
+  "license": "MIT",
+  "keywords": [
+    "gemini",
+    "browser-automation",
+    "image-generation",
+    "deep-research",
+    "video-generation",
+    "orca"
+  ]
+}

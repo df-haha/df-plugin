@@ -1,0 +1,34 @@
+{
+  "name": "gemini-web",
+  "version": "1.0.0",
+  "description": "Drive a signed-in Gemini web session through Orca's embedded browser: Q&A with model/thinking switching, local file upload, verbatim audio transcription (transcribe, --account-index multi-account, native orca-ide upload with <=10MB chunked eval fallback), original image download, Deep Research, and video generation.",
+  "author": {
+    "name": "df-haha"
+  },
+  "license": "MIT",
+  "keywords": [
+    "gemini",
+    "browser-automation",
+    "image-generation",
+    "deep-research",
+    "video-generation",
+    "orca"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Gemini Web",
+    "shortDescription": "Drive Gemini web via Orca browser: ask, transcribe, images, Deep Research, video",
+    "longDescription": "Automates a logged-in Gemini web session through the Orca embedded browser. Supports Q&A with model and thinking-level switching, multi-account scoping via --account-index, local file attachment (native orca-ide upload primary, <=10MB chunked eval fallback), verbatim audio transcription with resumable chunked state, original-resolution image extraction, asynchronous Deep Research runs with plan confirmation, and Veo video generation with resumable state.",
+    "developerName": "df-haha",
+    "category": "Research",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Ask Gemini web this question and give me the answer.",
+      "Generate an image with Gemini and save the original to disk.",
+      "Start a Gemini Deep Research run on this topic and fetch the report when done."
+    ]
+  }
+}

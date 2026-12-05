@@ -198,6 +198,14 @@
       "author": { "name": "df-haha" },
       "source": "./plugins/devin-cli",
       "category": "development"
+    },
+    {
+      "name": "gemini-web",
+      "description": "透過 Orca 內嵌瀏覽器驅動已登入的 Gemini 網頁版 — 問答＋模型/思考切換、歷史對話讀取、生圖下載原圖、Deep Research 四段式狀態機、本機檔案上傳、影片生成與續傳下載、音檔轉錄（transcribe）、多帳號 --account-index",
+      "version": "1.0.0",
+      "author": { "name": "df-haha" },
+      "source": "./plugins/gemini-web",
+      "category": "research"
     }
   ]
 }
