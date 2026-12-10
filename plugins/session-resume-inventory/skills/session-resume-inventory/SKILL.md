@@ -18,7 +18,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py"
 
 需求：Linux／WSL（讀 `/proc`）或原生 Windows（PowerShell 列程序；指令改用 `python`）、Python 3.9+；tmux 與 Orca 沒裝時該區自動略過。Windows 只看得到 Windows 側的 session，Codex 只認 `codex resume <id>` 啟動的，也查不到 session 在不在 Orca——報告的 Evidence 行會寫明。
 
-腳本只讀 `/proc`（Windows 改用 `Get-CimInstance Win32_Process`）、`~/.claude/sessions/<pid>.json`、Claude transcript、Codex rollout、git metadata、`tmux list-panes`、`orca-ide terminal list --json`，輸出下方格式的報告。跑完後由 main loop 做兩件事：
+腳本只讀 `/proc`（Windows 改用 `Get-CimInstance Win32_Process`）、`~/.claude/sessions/<pid>.json`、Claude transcript、Codex rollout、git metadata、`tmux list-panes`、`orca-ide terminal list --json`、`orca-ide agent list --json` 與唯讀開啟的 `~/.orca/agent-session-domain.db`（找 Agent 對話分頁背後的 session），輸出下方格式的報告。跑完後由 main loop 做兩件事：
 
 1. **補 work 摘要**：腳本的 work 欄只是「起頭／最新」使用者訊息原文，不夠判斷時再讀該 transcript 尾段，改寫成一兩句「目標＋目前階段」。
 2. **把完整報告放在最終回覆正文**（不要只留在 shell 輸出）。
@@ -28,6 +28,13 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py"
 使用者說「存 session」「關機前記錄」時，照順序做，**不可跳過勾選頁**：
 
 1. `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py" --save`：照常印出盤點報告，並把所有 session 存到 `~/.claude/session-snapshots/<時間>.json`。記下報告尾端「已存快照」那行的路徑。
+   - 快照除了此刻在跑的 session，也會從對話紀錄補收「上次快照之後開過又關掉」的 Claude session：上次快照之後有使用者親手打的訊息、沒下 `/session-close`、也不是只做 session 盤點的。報告尾端「已關但沒收尾的 session」那行列出補收幾個；回覆時照實轉述，不要只報在跑的數字。
+   - 補收的 session 在快照裡標 `"status": "closed"`、`"recovered_from": "transcript"`。啟動參數與是否在 Orca 只有它出現在上一份快照時才知道；不知道時 `in_orca` 是 `null`。
+   - 「上次快照」＝預設資料夾最上層 `saved_at` 最晚的那份（不看檔名；`--save PATH` 存到別處的不算）。`saved_at` 記這次盤點開始的時間。
+   - 不補收：Orca bot（`~/.orca/bots/` 底下）、`claude -p` 無頭執行、只有壓縮摘要／背景通知／其他 session 或 plugin 傳來的訊息／排程（`/loop`）／「Orca restarted. Resume…」、子代理對話。第一次存快照（還沒有上次快照）不補收。目前只補收 Claude Code 的 session，Codex 不補收。
+   - **開著的 Orca Agent 對話分頁**也算開著的 session（標 `"orca_chat"`）：這種分頁沒在回話時沒有程式，只看程式會漏。報告尾端「Orca Agent 對話分頁 N 個」那行要轉述。出現「⚠️ Agent 對話分頁這次沒查到，原因是…」時，照實告訴使用者這次沒算到這類分頁，請他對照 Orca 畫面上的對話分頁。
+   - **上一份快照裡還沒開回的 session 會帶進來**（標 `"carried_since"`），直到它被開回（存檔時在跑或分頁開著）為止；下過 `/session-close` 的不帶。報告尾端「帶進這份 N 個」那行要轉述。這類 session 會一直累積，使用者不要了就在勾選頁取消勾選。對話紀錄檔已不在的不帶，尾端會列名字，照實轉述。
+   - **分叉過的 session 看最新一代**：同一段對話被 Claude Code 換成新編號（新紀錄帶 `forkedFrom`），而且舊的之後沒再打字時，舊編號不補收、不帶下去；最新一代開著就照開著存，收尾了就整條不收，關著沒收尾就只收最新一代（標 `forked_from`）。尾端「已分叉成新 session 的舊 session」那行要轉述。
 2. **寫摘要檔**：在 scratchpad 寫一份 JSON，鍵是 session ID 前 8 碼，值是 `{"proj": 專案顯示名, "st": 狀態, "desc": 一兩句白話}`。
    - `desc` 寫「在做什麼＋目前停在哪、等使用者什麼」，不放 session ID。同名的 session（例如兩個都叫 `ai-copilot-ef`）一定要寫出彼此的差異，頁面上不顯示 ID，使用者只能靠內容分辨。腳本的起頭／最新訊息不夠判斷時，讀該 transcript 最後一則助理回覆再改寫。
    - `st` 只能是 `wait`（等使用者決定）、`going`（進行中）、`done`（已收尾）。`done` 預設不勾。
@@ -52,12 +59,13 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py"
 使用者說要「挑」「選」哪些開回時，改用勾選頁：照存快照的第 2～4 步，`build` 改 `--mode restore`；貼回後跑 `picker.py apply --mode restore --from-text <文字檔>`，它會把結果寫到 `session-snapshots/picked/` 並印出路徑（原快照不動），再用 `restore.py --snapshot <該路徑>` 走上面第 1、3、4 步。
 
 復原規則（腳本已實作）：
-- **已在跑的 session 一律略過**：同時比對 session 狀態檔與程序啟動參數裡的 `--resume <id>`，停在信任確認畫面的分頁也算已在跑，不會開第二份。
+- **已在跑的 session 一律略過**：同時比對 session 狀態檔、程序啟動參數裡的 `--resume <id>`、開著的 Orca Agent 對話分頁；停在信任確認畫面的分頁也算已在跑，不會開第二份。對話分頁已關的會開成終端機分頁，預覽標「原本是 Orca Agent 對話分頁」。復原當下查不到對話分頁時，原本是對話分頁的 session 不自動開、只列指令，預覽會印出原因。
 - **已收尾的 session 不開回**，列在「已收尾、不開回」區並附 resume 指令，使用者要開再手動開：
   - 下過 `/session-close`：Claude 對話紀錄裡有使用者打的 `/session-close` 指令（只認真正的指令紀錄，貼上的內容裡出現同樣字樣不算）或 `Skill(session-close)` 呼叫；Codex 是使用者訊息以 `$session-close`／`/session-close` 開頭。不看 `.jsonl.close` 記號檔（背景採集完就會消失）。
   - 只做 session 盤點／存快照／復原：用過本 skill（`/session-resume-inventory`、`Skill`、Codex 的 `$session-resume-inventory`，或跑 `inventory.py`／`restore.py`），且使用者打的每句話都只由 session 管理字眼組成（「存session」「復原 session」「關機前記錄」「重開機前清單」「開著哪些 session」「有哪些 claude/codex 在跑」「resume 指令」這類，20 字以內）。Claude 與 Codex 都適用。打過其他斜線指令（`/model`、`/clear`、`/compact` 除外）、貼過內容、跑過 `!` 指令，或做過任何別的事，就照常開回；讀紀錄出錯時也照常開回。
 - **照原啟動參數復原**：`--dangerously-skip-permissions`、`--model` 等白名單旗標會帶回 resume 指令；白名單外的參數列為「未保留參數」讓使用者自己判斷。
 - **只開回原本就在 Orca、且路徑已登記在 Orca 的 session**（以 worktree `id:` 指定位置）。路徑沒登記的只列出指令，**不自動 `orca repo add`**；原本不在 Orca 的（terminal／tmux）目前只列出指令，由使用者手動開。
+- **由對話紀錄補收、原本在哪開的不確定（`in_orca: null`）**：資料夾是 Orca 已登記的 worktree 就推定開在 Orca，預覽逐筆標「推定開在 Orca（由對話紀錄補收，原本在哪開的不確定）」；向使用者確認時要把這幾筆點出來。舊快照沒有 `in_orca` 欄位的項目照舊列為手動開。
 - 沒帶 `--dangerously-skip-permissions` 的 session 開在未信任的資料夾時，Claude 會先停在信任確認畫面，提醒使用者到該分頁按確認。
 
 ## 邊界
@@ -100,7 +108,7 @@ Codex：
 純文字友善的階層清單，**不用 Markdown 表格**。排序：
 
 1. 以完整絕對路徑分組並排序。
-2. 同一路徑內依 runtime 固定順序：`Claude Code`、`Codex`、`tmux`、`Orca`（沒有的就省略標題）。
+2. 同一路徑內依 runtime 固定順序：`Claude Code`、`Orca Agent 對話分頁（Claude）`、`Codex`、`tmux`、`Orca`（沒有的就省略標題）。
 3. 同一 runtime 內有名稱的依名稱排序，未命名的排後面、依 session ID 或 handle 排序。
 
 ```text
@@ -120,6 +128,14 @@ Branch: branch-name
   - work: 目標與目前階段
   - note: PID、多 process 共用、Orca handle、重開機敏感指令
 
+## Orca Agent 對話分頁（Claude）
+
+- session-name — done／working／waiting（Orca 回報的狀態）
+  - session ID: full-session-id
+  - resume: claude --resume full-session-id
+  - work: 目標與目前階段
+  - note: 分頁開著、沒有常駐程式；Orca 編號
+
 ## Codex
 
 - session-name — open
@@ -138,6 +154,7 @@ Branch: branch-name
   - work: 用途或 empty / not resumable
 
 重開機警告：列出所有 busy／shell session 與重開後要檢查什麼
+⚠️ Agent 對話分頁這次沒查到，原因是…（只有查不到時才有這行）
 ```
 
 格式要求：
@@ -146,6 +163,7 @@ Branch: branch-name
 - 非 Git 目錄標 `Branch: 非 Git repo`。
 - 同一 session ID 有多個 live process 時只列一次，note 列出所有 PID。
 - 已承載 Claude／Codex 的 Orca terminal 只記在該 session 的 note，Orca 區只列其他 terminal，避免重複。
+- Agent 對話分頁正在回話時也有程式，這時只列在 `Claude Code` 區；Orca bot（`~/.orca/bots/` 底下）與 Codex 對話分頁不列，數量寫在 Evidence 行。
 
 ## 證據標準
 
