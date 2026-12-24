@@ -46,9 +46,10 @@ CARD_YAML_BLOCK = re.compile(
 )
 TPE = timezone(timedelta(hours=8))
 
-# 整段 PS 腳本以命令列參數傳給 powershell.exe；Windows 命令列上限 32,767 字元（含結尾 null），
-# 另有 "powershell.exe -NoProfile -Command" 前綴與引號跳脫，留約 2,700 字元餘裕。
-MAX_PS_COMMAND_CHARS = 30_000
+# 整段 PS 腳本以命令列參數傳給 powershell.exe；Windows 命令列上限 32,767 個 UTF-16 單位（含結尾 null）。
+# 比的是整條命令列（見 windows_command_line_length），不是腳本字數。
+MAX_PS_COMMAND_CHARS = 32_766
+PS_COMMAND_PREFIX = ["powershell.exe", "-NoProfile", "-Command"]
 
 # --- directive 契約（主管端寫、屬下端讀的共享協定）------------------------
 # subject_prefix 可由 cockpit config 經 --subject-prefix 覆寫；marker 為語言中性 HTML 註解。
@@ -75,20 +76,27 @@ def build_compose_subject(subject_prefix: str, name: str, target_date: str) -> s
 
 
 def parse_bundle(md_path: Path) -> tuple[dict, list[dict], str]:
-    """切 bundle md：抽 bundle frontmatter + 每張卡 (yaml + body)。
-
-    回傳 (bundle_meta, cards[], full_text)
-    cards[i] = {"yaml": dict, "body_md": str, "yaml_block_start": int, "yaml_block_end": int}
-    """
+    """讀檔後交給 parse_bundle_text。回傳 (bundle_meta, cards[], full_text)。"""
     text = md_path.read_text(encoding="utf-8")
+    bundle_meta, cards = parse_bundle_text(text)
+    return bundle_meta, cards, text
 
+
+def parse_bundle_text(text: str) -> tuple[dict, list[dict]]:
+    """切 bundle 全文：抽 bundle frontmatter + 每張卡 (yaml + body)。
+
+    cards[i] = {"yaml": dict, "body_md": str, "yaml_block_start": int, "yaml_block_end": int,
+                "yaml_start": int, "yaml_end": int}
+    位移都以傳入的 text 為準；yaml_start/yaml_end 只框住 ```yaml 與 ``` 之間的 yaml 內容。
+    """
     # 抽 bundle frontmatter（檔頭 --- ... ---）
     m = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
     bundle_meta: dict = {}
-    body_after_bundle = text
+    offset = 0
     if m:
         bundle_meta = yaml.safe_load(m.group(1)) or {}
-        body_after_bundle = text[m.end() :]
+        offset = m.end()
+    body_after_bundle = text[offset:]
 
     cards = []
     # 在剩餘文字找所有 ```yaml ... ``` block
@@ -105,11 +113,13 @@ def parse_bundle(md_path: Path) -> tuple[dict, list[dict], str]:
             {
                 "yaml": card_yaml,
                 "body_md": match.group("body").strip(),
-                "yaml_block_start": match.start() + (text.find(body_after_bundle)),
-                "yaml_block_end": match.end() + (text.find(body_after_bundle)),
+                "yaml_block_start": match.start() + offset,
+                "yaml_block_end": match.end() + offset,
+                "yaml_start": match.start("yaml") + offset,
+                "yaml_end": match.end("yaml") + offset,
             }
         )
-    return bundle_meta, cards, text
+    return bundle_meta, cards
 
 
 def previous_workday(date_str: str) -> str:
@@ -431,18 +441,30 @@ try {{
 """
 
 
+def windows_command_line_length(ps_script: str) -> int:
+    """Windows 端收到的命令列長度（UTF-16 單位）。
+
+    依 Windows 引號規則組整條命令列（含 powershell.exe 前綴、外層引號、" 跳脫成 \"、
+    緊接 " 的反斜線加倍）再數 UTF-16 單位；表情符號等非 BMP 字元算 2。
+    已在 WSL 呼叫 powershell.exe 印 [Environment]::CommandLine.Length 實測相符。
+    """
+    line = subprocess.list2cmdline([*PS_COMMAND_PREFIX, ps_script])
+    return len(line.encode("utf-16-le")) // 2
+
+
 def _run_ps(ps_script: str) -> dict:
-    """跑 PS 腳本 + parse 最後一行 JSON。腳本超過命令列長度上限時不呼叫 PowerShell。"""
-    if len(ps_script) > MAX_PS_COMMAND_CHARS:
+    """跑 PS 腳本 + parse 最後一行 JSON。命令列超過 Windows 上限時不呼叫 PowerShell。"""
+    length = windows_command_line_length(ps_script)
+    if length > MAX_PS_COMMAND_CHARS:
         return {
             "status": "failed",
             "error": (
-                f"信件內文太長，無法交給 Outlook：目前腳本長度 {len(ps_script):,} 字元，"
+                f"信件內文太長，無法交給 Outlook：目前命令列長度 {length:,} 字元，"
                 f"上限 {MAX_PS_COMMAND_CHARS:,} 字元。請縮短這張卡的內容，或拆成兩封寄。"
             ),
         }
     result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command", ps_script],
+        [*PS_COMMAND_PREFIX, ps_script],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     output = result.stdout.strip()
@@ -507,24 +529,35 @@ def open_compose_draft(
 
 
 def update_card_in_bundle(
-    md_path: Path,
     full_text: str,
     card_index: int,
-    cards: list[dict],
+    card_id: str,
     update_fields: dict,
 ) -> str:
-    """把單張卡的 yaml 部分更新（review_status, sent_at 等）後 dump 回 md。"""
+    """回傳把第 card_index 張卡的 yaml 更新（review_status, sent_at 等）後的全文。
+
+    每次都從傳入的 full_text 重新切卡，前面的卡改過、全文長度變了也找得到對的位置。
+    只換 ```yaml 與 ``` 之間的 yaml，內文與其他文字逐字不變。
+    該位置的卡 card_id 對不上時丟 ValueError，不猜。
+    """
+    _, cards = parse_bundle_text(full_text)
+    if card_index >= len(cards) or cards[card_index]["yaml"].get("card_id") != card_id:
+        raise ValueError(f"卡片檔內容和寄送時不一致，找不到第 {card_index + 1} 張卡（card_id={card_id}）")
     card = cards[card_index]
     new_yaml = {**card["yaml"], **update_fields}
     new_yaml_text = yaml.safe_dump(new_yaml, allow_unicode=True, sort_keys=False).rstrip()
+    return full_text[: card["yaml_start"]] + new_yaml_text + full_text[card["yaml_end"] :]
 
-    # 替換對應 yaml block
-    old_block_text = full_text[card["yaml_block_start"] : card["yaml_block_end"]]
-    body_part = old_block_text.split("```\n", 2)[2] if "```\n" in old_block_text else ""
-    new_block = f"```yaml\n{new_yaml_text}\n```\n\n{body_part.lstrip()}"
 
-    new_full = full_text[: card["yaml_block_start"]] + new_block + full_text[card["yaml_block_end"] :]
-    return new_full
+def write_text_atomic(path: Path, text: str) -> None:
+    """先寫同資料夾的暫存檔再改名蓋過去；中途失敗時原檔不變、暫存檔清掉。"""
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def main():
@@ -585,7 +618,6 @@ def main():
     # reply 比對用的日報主旨：{date}=ISO、{date_slash}=YYYY/MM/DD（見 resolve_report_subject）
     report_subject = resolve_report_subject(args.report_subject, target_date)
 
-    new_full_text = full_text
     for idx, card in enumerate(cards):
         yaml_data = card["yaml"]
         employee = yaml_data.get("employee", {})
@@ -637,30 +669,44 @@ def main():
                                             args.auto_send, outlook_account=args.report_account)
 
         if result.get("status") in ("sent", "draft"):
+            # 信已寄出或草稿已開：之後任何一步出錯都不可默默當掉，否則「信寄了但沒記錄」、重跑再寄一次。
+            # 每張卡成功就立刻寫回磁碟；先存檔再印訊息，印訊息出錯不會被誤判成沒存到。
+            try:
+                entry_id = str(result.get("entry_id") or "")
+                conv_id = str(result.get("conversation_id") or "")
+                update_fields = {
+                    "review_status": "sent" if result["status"] == "sent" else "draft",
+                    "sent_at": datetime.now(TPE).isoformat() if result["status"] == "sent" else None,
+                    "review_message_id": result.get("entry_id", ""),
+                    "review_thread_id": result.get("conversation_id", ""),
+                    "last_review_action_at": datetime.now(TPE).isoformat(),
+                }
+                # 從磁碟重讀：寄送期間檔案被別人改過時，不拿舊內容蓋掉；卡片對不上就由 card_id 核對擋下。
+                current_text = md_path.read_text(encoding="utf-8")
+                write_text_atomic(
+                    md_path,
+                    update_card_in_bundle(current_text, idx, yaml_data["card_id"], update_fields),
+                )
+            except BaseException as exc:  # noqa: BLE001 — 不論哪種錯（含 Ctrl+C）都要讓使用者知道信已寄出
+                done = "信已寄出" if result["status"] == "sent" else "Outlook 草稿已開好"
+                print(
+                    f"[ERROR] 卡 {idx + 1} ({name}) {done}，但沒記錄到檔案：{exc}\n"
+                    f"        卡片檔：{md_path}\n"
+                    "        重跑前請先到 Outlook 確認這張卡的信，並手動把這張卡的 review_status "
+                    "改成實際狀態；否則重跑會再處理這張卡。後面的卡都還沒處理。",
+                    file=sys.stderr,
+                )
+                sys.exit(3)
             print(
                 f"[OK] 卡 {idx + 1} ({name}) → status={result['status']}, "
-                f"entry_id={result.get('entry_id', '')[:30]}, conv_id={result.get('conversation_id', '')[:30]}"
+                f"entry_id={entry_id[:30]}, conv_id={conv_id[:30]}"
             )
-            update_fields = {
-                "review_status": "sent" if result["status"] == "sent" else "draft",
-                "sent_at": datetime.now(TPE).isoformat() if result["status"] == "sent" else None,
-                "review_message_id": result.get("entry_id", ""),
-                "review_thread_id": result.get("conversation_id", ""),
-                "last_review_action_at": datetime.now(TPE).isoformat(),
-            }
-            new_full_text = update_card_in_bundle(
-                md_path, new_full_text, idx, cards, update_fields
-            )
+            print(f"[OK] 已更新 bundle md: {md_path}")
         else:
             print(
                 f"[FAIL] 卡 {idx + 1} ({name}) → {result.get('error', 'unknown')}",
                 file=sys.stderr,
             )
-
-    # 寫回 bundle md（如有更新）
-    if not args.dry_run and new_full_text != full_text:
-        md_path.write_text(new_full_text, encoding="utf-8")
-        print(f"[OK] 已更新 bundle md: {md_path}")
 
     print("[DONE]")
 
