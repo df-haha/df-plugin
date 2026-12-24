@@ -46,6 +46,10 @@ CARD_YAML_BLOCK = re.compile(
 )
 TPE = timezone(timedelta(hours=8))
 
+# 整段 PS 腳本以命令列參數傳給 powershell.exe；Windows 命令列上限 32,767 字元（含結尾 null），
+# 另有 "powershell.exe -NoProfile -Command" 前綴與引號跳脫，留約 2,700 字元餘裕。
+MAX_PS_COMMAND_CHARS = 30_000
+
 # --- directive 契約（主管端寫、屬下端讀的共享協定）------------------------
 # subject_prefix 可由 cockpit config 經 --subject-prefix 覆寫；marker 為語言中性 HTML 註解。
 DEFAULT_SUBJECT_PREFIX = "【每日追蹤】"
@@ -258,14 +262,31 @@ def _attach_ps_line(var: str, attachment_path: Path | None) -> str:
     return ""
 
 
-def _ps_body_from_base64_line(html_body: str) -> str:
-    """組「$body = 還原 HTML 內文」的 PS 行。
+def _ps_utf8_from_base64(text: str) -> str:
+    """組「把 UTF-8 base64 還原成原字串」的 PS 運算式。
 
-    內文以 UTF-8 base64 放進單引號字串：base64 只含 A-Za-z0-9+/=，PowerShell 不會展開
-    $1,200 / $(...) 之類的字，內文裡的 "@ / '@ / 彎引號也不會提早結束字串。
+    base64 只含 A-Za-z0-9+/=，放進單引號字串時 PowerShell 不會展開 $1,200 / $(...)，
+    也不會被 "@、'@ 或彎引號（PowerShell 把 ‘ ’ ‚ ‛ 也當單引號）提早結束。
     """
-    encoded = base64.b64encode(html_body.encode("utf-8")).decode("ascii")
-    return f"$body = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}'))"
+    encoded = base64.b64encode(str(text).encode("utf-8")).decode("ascii")
+    return f"[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}'))"
+
+
+def _ps_body_from_base64_line(html_body: str) -> str:
+    """組「$body = 還原 HTML 內文」的 PS 行（內文不以原文出現在腳本裡）。"""
+    return f"$body = {_ps_utf8_from_base64(html_body)}"
+
+
+def _ps_subject_filter_lines(subject: str) -> str:
+    """組 Outlook Items.Restrict 主旨精確比對條件的 PS 行。
+
+    主旨經 base64 還原，PowerShell 不解讀其中的 $、"、彎引號。
+    依 Microsoft 文件：值用單引號包時，值裡的單引號前面再加一個單引號跳脫；雙引號不需跳脫。
+    """
+    return (
+        f"$subjectText = {_ps_utf8_from_base64(subject)}\n"
+        "    $filter = \"[Subject] = '\" + $subjectText.Replace(\"'\", \"''\") + \"'\""
+    )
 
 
 def build_reply_ps(
@@ -290,7 +311,8 @@ def build_reply_ps(
     所有內插值經 _psq 跳脫，避免單引號破壞 PS 語法。
     """
     acct, iname, folder = _psq(outlook_account), _psq(inbox_name), _psq(inbox_folder)
-    subj, email_q, name_q = _psq(report_subject_pattern), _psq(employee_email), _psq(employee_name)
+    filter_lines = _ps_subject_filter_lines(report_subject_pattern)
+    email_q, name_q = _psq(employee_email), _psq(employee_name)
     body_line = _ps_body_from_base64_line(html_body)
     return f"""
 $ErrorActionPreference = 'Stop'
@@ -313,7 +335,7 @@ try {{
     }}
     if ($targetFolder -eq $null) {{ $targetFolder = $inbox }}
 
-    $filter = "[Subject] = '{subj}'"
+    {filter_lines}
     $items = $targetFolder.Items.Restrict($filter)
     $items.Sort('[ReceivedTime]', $true)
 
@@ -410,7 +432,15 @@ try {{
 
 
 def _run_ps(ps_script: str) -> dict:
-    """跑 PS 腳本 + parse 最後一行 JSON。"""
+    """跑 PS 腳本 + parse 最後一行 JSON。腳本超過命令列長度上限時不呼叫 PowerShell。"""
+    if len(ps_script) > MAX_PS_COMMAND_CHARS:
+        return {
+            "status": "failed",
+            "error": (
+                f"信件內文太長，無法交給 Outlook：目前腳本長度 {len(ps_script):,} 字元，"
+                f"上限 {MAX_PS_COMMAND_CHARS:,} 字元。請縮短這張卡的內容，或拆成兩封寄。"
+            ),
+        }
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-Command", ps_script],
         capture_output=True, text=True, encoding="utf-8", errors="replace",

@@ -86,7 +86,7 @@ def test_reply_ps_honors_custom_folder_and_subject():
         "Custom Folder", "<b>hi</b>", "", "$reply.Display()", "draft",
     )
     assert "Custom Folder" in ps
-    assert "Daily Report 2026/06/02" in ps
+    assert "Daily Report 2026/06/02" in _decoded_b64_literals(ps)   # 主旨以 base64 嵌入
     assert "每日工作報告" not in ps          # 不應殘留中文預設
 
 
@@ -127,7 +127,9 @@ def test_reply_ps_escapes_single_quotes():
         outlook_account="boss@acme.example", inbox_name="收件匣",
     )
     assert "O''Connor" in ps
-    assert "Sub''s" in ps
+    # 主旨以 base64 嵌入，PS 端再把 ' 變 ''：Outlook 收到 [Subject] = 'Sub''s'（與修改前相同）
+    assert "Sub's" in _decoded_b64_literals(ps)
+    assert _SUBJECT_FILTER_LINE in ps
     assert "Fol''der" in ps
 
 
@@ -186,6 +188,12 @@ def test_compose_ps_account_guarded_when_empty():
 # 行首 "@ 會提早結束字串。內文須以 PS 不解讀的形式嵌入，且還原後逐字相同。
 
 _B64_LITERAL_RE = re.compile(r"FromBase64String\('([A-Za-z0-9+/=]*)'\)")
+_BODY_B64_RE = re.compile(r"\$body = [^\n]*FromBase64String\('([A-Za-z0-9+/=]*)'\)")
+_SUBJECT_FILTER_LINE = "$filter = \"[Subject] = '\" + $subjectText.Replace(\"'\", \"''\") + \"'\""
+
+
+def _decoded_b64_literals(ps: str) -> list[str]:
+    return [base64.b64decode(x).decode("utf-8") for x in _B64_LITERAL_RE.findall(ps)]
 
 TRICKY_BODIES = {
     "dollar_amount": "<p>本月獎金 $1,200，另補 $300.50</p>",
@@ -219,7 +227,7 @@ def test_ps_html_body_roundtrips_exactly(kind: str, body_key: str) -> None:
     """內文以 base64 嵌入：解回來與原文逐字相同。"""
     html_body = TRICKY_BODIES[body_key]
     ps = _build(kind, html_body)
-    literals = _B64_LITERAL_RE.findall(ps)
+    literals = _BODY_B64_RE.findall(ps)
     assert len(literals) == 1, "內文應以單一 base64 字面值嵌入"
     assert base64.b64decode(literals[0]).decode("utf-8") == html_body
 
@@ -239,3 +247,85 @@ def test_open_compose_requires_email():
     res = scc.open_compose_draft("", "subj", "<b>x</b>", None, False)
     assert res["status"] == "failed"
     assert "email" in res["error"]
+
+
+# --- 腳本太長：送出前擋下，不呼叫 PowerShell ------------------------------
+# 整段腳本當命令列參數傳給 powershell.exe，Windows 命令列上限約 32,767 字元；
+# 超過時 subprocess 只丟看不懂的系統錯誤，要改成白話訊息。
+
+def _forbid_subprocess(monkeypatch: pytest.MonkeyPatch) -> list:
+    calls: list = []
+
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("腳本太長時不應呼叫 PowerShell")
+
+    monkeypatch.setattr(scc.subprocess, "run", fake_run)
+    return calls
+
+
+@pytest.mark.parametrize("kind", ["reply", "compose"])
+def test_too_long_script_fails_without_calling_powershell(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    calls = _forbid_subprocess(monkeypatch)
+    huge_body = "<p>" + "很長的內文" * 6000 + "</p>"
+    if kind == "reply":
+        res = scc.open_reply_draft(
+            "A Chen", "a.chen@acme.example", "2026-06-02", huge_body, None,
+        )
+    else:
+        res = scc.open_compose_draft("a.chen@acme.example", "S", huge_body, None)
+    assert calls == []
+    assert res["status"] == "failed"
+    assert set(res) == {"status", "error"}
+    m = re.search(r"目前腳本長度 ([\d,]+) 字元", res["error"])
+    assert m is not None
+    assert int(m.group(1).replace(",", "")) > scc.MAX_PS_COMMAND_CHARS
+    assert f"{scc.MAX_PS_COMMAND_CHARS:,}" in res["error"]
+    assert "太長" in res["error"]
+
+
+def test_length_limit_leaves_margin_below_windows_limit() -> None:
+    assert scc.MAX_PS_COMMAND_CHARS < 32_767
+
+
+def test_normal_script_still_calls_powershell(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Done:
+        stdout = '{"status":"draft","entry_id":"E","conversation_id":""}'
+        stderr = ""
+
+    calls: list = []
+    monkeypatch.setattr(scc.subprocess, "run", lambda *a, **k: calls.append(a) or Done())
+    res = scc.open_compose_draft("a.chen@acme.example", "S", "<p>短內文</p>", None)
+    assert len(calls) == 1
+    assert res["status"] == "draft"
+
+
+# --- 主旨進 Outlook 篩選條件：PowerShell 不展開、不壞語法 ----------------
+# 舊寫法把主旨塞進 PS 雙引號字串：$name / $(...) 被展開，" 提早結束字串。
+# 主旨改以 base64 嵌入，PS 端還原後依 Microsoft 文件把 ' 變 ''（Restrict 單引號值的跳脫）。
+# 彎引號也要測：PowerShell 把 ‘ ’ ‚ ‛ 當單引號、“ ” „ 當雙引號。
+
+TRICKY_SUBJECTS = {
+    "dollar_var": "每日工作報告 $zzSentinel",
+    "subexpression": "每日工作報告 $(Get-Date)",
+    "double_quote": '每日工作報告 "重要" 2026/06/02',
+    "single_quote": "Today's 每日工作報告",
+    "curly_quotes": "Today’s ‘彎單’ “彎雙” a‚b‛c„d",
+    "mixed": "它's \"$zzSentinel\" $(Get-Date) 中文",
+}
+
+
+@pytest.mark.parametrize("subj_key", sorted(TRICKY_SUBJECTS))
+def test_reply_subject_embedded_as_base64(subj_key: str) -> None:
+    subject = TRICKY_SUBJECTS[subj_key]
+    ps = scc.build_reply_ps(
+        "A Chen", "a.chen@acme.example", subject, "Daily Reports",
+        "<b>hi</b>", "", "$reply.Display()", "draft",
+    )
+    assert subject in _decoded_b64_literals(ps)
+    assert _SUBJECT_FILTER_LINE in ps
+    assert subject not in ps
+    for token in ("$zzSentinel", "$(Get-Date)", "’", "“", "‚"):
+        assert token not in ps
