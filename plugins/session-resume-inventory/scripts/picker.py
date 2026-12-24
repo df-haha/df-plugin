@@ -18,6 +18,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from inventory import latest_snapshot as latest_by_saved_at  # noqa: E402
+
 HOME = Path.home()
 SNAPSHOT_DIR = HOME / ".claude" / "session-snapshots"
 TEMPLATE = Path(__file__).with_name("picker_template.html")
@@ -43,6 +46,17 @@ def short(text: str) -> str:
     return text if len(text) <= DESC_LEN else text[:DESC_LEN] + "…"
 
 
+def source_note(s: dict) -> str:
+    """Why a session not running right now is on the list, shown under its name."""
+    if s.get("carried_since"):
+        return f"・{s['carried_since'][:10]} 的快照起還沒開回"
+    if s.get("recovered_from") == "transcript":
+        return "・已關、由對話紀錄補收"
+    if s.get("orca_chat"):
+        return "・Orca 對話分頁"
+    return ""
+
+
 def build_rows(sessions: list[dict], notes: dict[str, dict]) -> list[dict]:
     """One row per resumable session, grouped by project in first-seen order."""
     rows: list[dict] = []
@@ -54,7 +68,7 @@ def build_rows(sessions: list[dict], notes: dict[str, dict]) -> list[dict]:
         st = note.get("st") or ("going" if s.get("status") in ("busy", "shell") else "unknown")
         rows.append({
             "sid": sid,
-            "name": s.get("name") or f"{s['runtime']} {sid}",
+            "name": (s.get("name") or f"{s['runtime']} {sid}") + source_note(s),
             "proj": note.get("proj") or project_of(s.get("cwd", "")),
             "st": st if st in STATES else "unknown",
             "desc": short(note.get("desc") or s.get("hint") or "（沒有可用的摘要）"),
@@ -159,10 +173,10 @@ def apply_pick(snap_path: Path, prefixes: list[str], mode: str, allow_empty: boo
 
 
 def latest_snapshot() -> Path:
-    candidates = sorted(SNAPSHOT_DIR.glob("*.json"))
-    if not candidates:
+    path = latest_by_saved_at(SNAPSHOT_DIR)  # same rule as saving and restoring
+    if path is None:
         sys.exit(f"找不到快照：{SNAPSHOT_DIR} 是空的。先跑 inventory.py --save。")
-    return candidates[-1]
+    return path
 
 
 def main() -> None:
