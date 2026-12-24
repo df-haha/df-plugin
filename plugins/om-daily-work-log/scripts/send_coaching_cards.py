@@ -618,7 +618,6 @@ def main():
     # reply 比對用的日報主旨：{date}=ISO、{date_slash}=YYYY/MM/DD（見 resolve_report_subject）
     report_subject = resolve_report_subject(args.report_subject, target_date)
 
-    new_full_text = full_text
     for idx, card in enumerate(cards):
         yaml_data = card["yaml"]
         employee = yaml_data.get("employee", {})
@@ -671,14 +670,10 @@ def main():
 
         if result.get("status") in ("sent", "draft"):
             # 信已寄出或草稿已開：之後任何一步出錯都不可默默當掉，否則「信寄了但沒記錄」、重跑再寄一次。
-            # 每張卡成功就立刻寫回磁碟。
+            # 每張卡成功就立刻寫回磁碟；先存檔再印訊息，印訊息出錯不會被誤判成沒存到。
             try:
                 entry_id = str(result.get("entry_id") or "")
                 conv_id = str(result.get("conversation_id") or "")
-                print(
-                    f"[OK] 卡 {idx + 1} ({name}) → status={result['status']}, "
-                    f"entry_id={entry_id[:30]}, conv_id={conv_id[:30]}"
-                )
                 update_fields = {
                     "review_status": "sent" if result["status"] == "sent" else "draft",
                     "sent_at": datetime.now(TPE).isoformat() if result["status"] == "sent" else None,
@@ -686,11 +681,13 @@ def main():
                     "review_thread_id": result.get("conversation_id", ""),
                     "last_review_action_at": datetime.now(TPE).isoformat(),
                 }
-                new_full_text = update_card_in_bundle(
-                    new_full_text, idx, yaml_data["card_id"], update_fields
+                # 從磁碟重讀：寄送期間檔案被別人改過時，不拿舊內容蓋掉；卡片對不上就由 card_id 核對擋下。
+                current_text = md_path.read_text(encoding="utf-8")
+                write_text_atomic(
+                    md_path,
+                    update_card_in_bundle(current_text, idx, yaml_data["card_id"], update_fields),
                 )
-                write_text_atomic(md_path, new_full_text)
-            except Exception as exc:  # noqa: BLE001 — 不論哪種錯都要讓使用者知道信已寄出
+            except BaseException as exc:  # noqa: BLE001 — 不論哪種錯（含 Ctrl+C）都要讓使用者知道信已寄出
                 done = "信已寄出" if result["status"] == "sent" else "Outlook 草稿已開好"
                 print(
                     f"[ERROR] 卡 {idx + 1} ({name}) {done}，但沒記錄到檔案：{exc}\n"
@@ -700,6 +697,10 @@ def main():
                     file=sys.stderr,
                 )
                 sys.exit(3)
+            print(
+                f"[OK] 卡 {idx + 1} ({name}) → status={result['status']}, "
+                f"entry_id={entry_id[:30]}, conv_id={conv_id[:30]}"
+            )
             print(f"[OK] 已更新 bundle md: {md_path}")
         else:
             print(

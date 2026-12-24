@@ -642,15 +642,65 @@ def test_subject_filter_runs_in_powershell() -> None:
     expected = "[Subject] = '" + subject.replace("'", "''") + "'"
     out = ""
     for _ in range(3):  # WSL 呼叫 Windows 偶爾逾時，重試
-        r = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-Command",
-             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n" + script],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+        try:
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n" + script],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
         out = r.stdout.strip()
         if out:
             break
+    if not out:
+        pytest.skip("powershell.exe 沒有回應（WSL 呼叫 Windows 逾時，或這個環境不能執行它）")
     assert out == expected
+
+
+def test_main_keeps_text_added_to_file_while_sending(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """寄送期間有人往卡片檔加字：寫回時從磁碟重讀，不拿舊內容蓋掉。"""
+    md = tmp_path / "team_coaching_cards_2026-06-02.md"
+    md.write_text(BUNDLES["plain_bodies"], encoding="utf-8")
+    fake = _FakePS("sent")
+    inner = fake.__call__
+    added = "\n\n外部在寄送期間加的一段字\n"
+
+    def editing_ps(args, *a, **k):
+        if args[0] == "powershell.exe" and not fake.ps_calls:
+            md.write_text(md.read_text(encoding="utf-8") + added, encoding="utf-8")
+        return inner(args, *a, **k)
+
+    _run_main(monkeypatch, md, editing_ps, "--auto-send")
+    new_text = md.read_text(encoding="utf-8")
+    assert new_text.endswith(added)
+    assert _skeleton(new_text) == _skeleton(BUNDLES["plain_bodies"] + added)
+    assert [y["review_status"] for y in _card_yamls(new_text)] == ["sent", "sent"]
+
+
+def test_main_stops_when_card_removed_from_file_while_sending(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """寄送期間卡片被從檔案刪掉：不把它寫回來，停下並告知信已寄出。"""
+    md = tmp_path / "team_coaching_cards_2026-06-02.md"
+    md.write_text(BUNDLES["plain_bodies"], encoding="utf-8")
+    fake = _FakePS("sent")
+    inner = fake.__call__
+    without_first = _FRONT + _card_yaml("c-2", "Beta") + "\n## 卡 2 — Beta\n"
+
+    def deleting_ps(args, *a, **k):
+        if args[0] == "powershell.exe" and not fake.ps_calls:
+            md.write_text(without_first, encoding="utf-8")
+        return inner(args, *a, **k)
+
+    with pytest.raises(SystemExit) as exc:
+        _run_main(monkeypatch, md, deleting_ps, "--auto-send")
+    assert exc.value.code == 3
+    assert len(fake.ps_calls) == 1
+    assert md.read_text(encoding="utf-8") == without_first
+    assert "沒記錄到檔案" in capsys.readouterr().err
 
 
 def test_main_writes_back_when_powershell_returns_null_ids(
