@@ -82,7 +82,7 @@
     {
       "name": "om-daily-work-log",
       "description": "營運主管 coaching loop（員工只裝這一個，自給自足）— 主管產澄清問題卡，compose/reply 兩路寄出（directive marker 契約，嚴格 email 比對防串錯人）；屬下日誌 directive-first 偵測主管催辦信並用 CC 回覆，HTML anchor 標記讓主管 /hi 解析閉環。日誌與寄信 vendored 自 daily-work-log，無須額外安裝。需 Windows + Outlook Desktop + outlook-local MCP（見 work-log-onboarding skill）",
-      "version": "1.3.1",
+      "version": "1.3.2",
       "author": { "name": "df-haha" },
       "source": "./plugins/om-daily-work-log",
       "category": "productivity"

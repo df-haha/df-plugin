@@ -25,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
 import subprocess
@@ -257,6 +258,16 @@ def _attach_ps_line(var: str, attachment_path: Path | None) -> str:
     return ""
 
 
+def _ps_body_from_base64_line(html_body: str) -> str:
+    """組「$body = 還原 HTML 內文」的 PS 行。
+
+    內文以 UTF-8 base64 放進單引號字串：base64 只含 A-Za-z0-9+/=，PowerShell 不會展開
+    $1,200 / $(...) 之類的字，內文裡的 "@ / '@ / 彎引號也不會提早結束字串。
+    """
+    encoded = base64.b64encode(html_body.encode("utf-8")).decode("ascii")
+    return f"$body = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}'))"
+
+
 def build_reply_ps(
     employee_name: str,
     employee_email: str,
@@ -280,6 +291,7 @@ def build_reply_ps(
     """
     acct, iname, folder = _psq(outlook_account), _psq(inbox_name), _psq(inbox_folder)
     subj, email_q, name_q = _psq(report_subject_pattern), _psq(employee_email), _psq(employee_name)
+    body_line = _ps_body_from_base64_line(html_body)
     return f"""
 $ErrorActionPreference = 'Stop'
 try {{
@@ -335,12 +347,7 @@ try {{
         exit 0
     }}
 
-    if (-not (Test-Path "C:\\temp")) {{ New-Item -ItemType Directory -Path "C:\\temp" | Out-Null }}
-    $htmlContent = @"
-{html_body}
-"@
-    [System.IO.File]::WriteAllText("C:\\temp\\coaching_card.html", $htmlContent, [System.Text.Encoding]::UTF8)
-    $body = [System.IO.File]::ReadAllText("C:\\temp\\coaching_card.html", [System.Text.Encoding]::UTF8)
+    {body_line}
 
     $reply = $matchedMail.Reply()
     $reply.HTMLBody = $body + $reply.HTMLBody  # prepend
@@ -351,7 +358,6 @@ try {{
     $convId = ''
     try {{ $entryId = $reply.EntryID }} catch {{}}
     try {{ $convId = $reply.ConversationID }} catch {{}}
-    Remove-Item "C:\\temp\\coaching_card.html" -ErrorAction SilentlyContinue
     Write-Output (ConvertTo-Json @{{ status='{final_status}'; entry_id=$entryId; conversation_id=$convId }} -Compress)
 }} catch {{
     Write-Output (ConvertTo-Json @{{ status='failed'; error=$_.Exception.Message }} -Compress)
@@ -374,16 +380,12 @@ def build_compose_ps(
     避免多帳號 setup 從錯誤信箱寄出（尤其 --auto-send）。
     """
     email_q, subject_q, acct_q = _psq(employee_email), _psq(subject), _psq(outlook_account)
+    body_line = _ps_body_from_base64_line(html_body)
     return f"""
 $ErrorActionPreference = 'Stop'
 try {{
     $outlook = New-Object -ComObject Outlook.Application
-    if (-not (Test-Path "C:\\temp")) {{ New-Item -ItemType Directory -Path "C:\\temp" | Out-Null }}
-    $htmlContent = @"
-{html_body}
-"@
-    [System.IO.File]::WriteAllText("C:\\temp\\coaching_card.html", $htmlContent, [System.Text.Encoding]::UTF8)
-    $body = [System.IO.File]::ReadAllText("C:\\temp\\coaching_card.html", [System.Text.Encoding]::UTF8)
+    {body_line}
 
     $mail = $outlook.CreateItem(0)  # olMailItem
     $mail.To = '{email_q}'
@@ -400,7 +402,6 @@ try {{
 
     $entryId = ''
     try {{ $entryId = $mail.EntryID }} catch {{}}
-    Remove-Item "C:\\temp\\coaching_card.html" -ErrorAction SilentlyContinue
     Write-Output (ConvertTo-Json @{{ status='{final_status}'; entry_id=$entryId; conversation_id='' }} -Compress)
 }} catch {{
     Write-Output (ConvertTo-Json @{{ status='failed'; error=$_.Exception.Message }} -Compress)

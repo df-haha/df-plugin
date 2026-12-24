@@ -9,9 +9,12 @@
 
 from __future__ import annotations
 
+import base64
 import re
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -176,6 +179,59 @@ def test_compose_ps_sets_send_using_account():
 def test_compose_ps_account_guarded_when_empty():
     ps = scc.build_compose_ps("a@x.example", "S", "h", "", "$mail.Display()", "draft")
     assert "$account = ''" in ps   # 空 account → if guard 不誤設
+
+
+# --- HTML 內文不得被 PowerShell 展開或提早結束 -------------------------
+# 舊寫法把 HTML 塞進雙引號 here-string（@" … "@）：$1,200 / $name 被當變數展開，
+# 行首 "@ 會提早結束字串。內文須以 PS 不解讀的形式嵌入，且還原後逐字相同。
+
+_B64_LITERAL_RE = re.compile(r"FromBase64String\('([A-Za-z0-9+/=]*)'\)")
+
+TRICKY_BODIES = {
+    "dollar_amount": "<p>本月獎金 $1,200，另補 $300.50</p>",
+    "dollar_var": "<p>請 $name 確認 $zzSentinel 與 $env:USERNAME</p>",
+    "subexpression": "<p>時間 $(Get-Date) 與 ${x} 與 $($a + 1)</p>",
+    "terminator_double": '<p>前一行</p>\n"@\n<p>後一行 $zzSentinel</p>',
+    "terminator_single": "<p>前一行</p>\n'@\n<p>後一行</p>",
+    "terminator_curly": "<p>前</p>\n”@\n’@\n<p>後</p>",
+    "quotes_backtick_cjk": (
+        "<p style=\"color: #333;\">它's `code` 與 ``雙反引號`` "
+        "「中文」‘彎單引號’“彎雙引號” 🙂</p>"
+    ),
+}
+
+
+def _build(kind: str, html_body: str) -> str:
+    if kind == "reply":
+        return scc.build_reply_ps(
+            "A Chen", "a.chen@acme.example", "每日工作報告 2026/06/02",
+            "Daily Reports", html_body, "", "$reply.Display()", "draft",
+        )
+    return scc.build_compose_ps(
+        "a.chen@acme.example", "【每日追蹤】 A Chen 2026-06-02",
+        html_body, "", "$mail.Display()", "draft",
+    )
+
+
+@pytest.mark.parametrize("kind", ["reply", "compose"])
+@pytest.mark.parametrize("body_key", sorted(TRICKY_BODIES))
+def test_ps_html_body_roundtrips_exactly(kind: str, body_key: str) -> None:
+    """內文以 base64 嵌入：解回來與原文逐字相同。"""
+    html_body = TRICKY_BODIES[body_key]
+    ps = _build(kind, html_body)
+    literals = _B64_LITERAL_RE.findall(ps)
+    assert len(literals) == 1, "內文應以單一 base64 字面值嵌入"
+    assert base64.b64decode(literals[0]).decode("utf-8") == html_body
+
+
+@pytest.mark.parametrize("kind", ["reply", "compose"])
+@pytest.mark.parametrize("body_key", sorted(TRICKY_BODIES))
+def test_ps_html_body_not_in_expandable_position(kind: str, body_key: str) -> None:
+    """內文原文不可出現在 PS 腳本裡，也不可再用 here-string。"""
+    ps = _build(kind, TRICKY_BODIES[body_key])
+    assert '@"' not in ps and "@'" not in ps
+    for token in ("$zzSentinel", "$1,200", "$(Get-Date)", "${x}"):
+        assert token not in ps
 
 
 def test_open_compose_requires_email():
